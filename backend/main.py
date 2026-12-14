@@ -41,6 +41,7 @@ from .ledger import (
     create_account,
     create_working_order,
     get_chain_summary,
+    get_pledged_short_call_shares,
     get_trade_timeline,
     open_trade,
     preview_close_trade,
@@ -78,12 +79,12 @@ from .strategies import (
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 FRONTEND_DIR = PROJECT_ROOT / "frontend"
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.2.0"
 WORKSPACE_COOKIE = "wb_workspace_id"
 CURRENT_WORKSPACE_ID: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("CURRENT_WORKSPACE_ID", default=None)
 
 app = FastAPI(
-    title="Lawrence 期權策略工作台 V2.1",
+    title="Lawrence 期權策略工作台 V2.2",
     version=APP_VERSION,
 )
 
@@ -275,6 +276,7 @@ class SettleTradeReq(BaseModel):
 
 
 class OrderCheckReq(BaseModel):
+    account_id: Optional[str] = None
     intended_strategy: Optional[str] = None
     legs: List[Dict[str, Any]]
     net_type: str = "CREDIT"
@@ -295,6 +297,8 @@ class OrderCheckReq(BaseModel):
     target_net_profit_dollars: Optional[str] = None
     verified_cash: Optional[str] = None
     verified_stock_shares: Optional[str] = None
+    already_pledged_shares: Optional[str] = None
+    reserve_shares_floor: Optional[str] = None
     far_leg_assumption: Optional[Dict[str, Any]] = None
     greeks_input: Optional[Dict[str, Any]] = None
 
@@ -379,7 +383,7 @@ def health():
     return {
         "status": "ok",
         "version": APP_VERSION,
-        "app": "Lawrence 期權策略工作台 V2.1",
+        "app": "Lawrence 期權策略工作台 V2.2",
         "times": format_dual_times(now),
         "today_ny": today_ny,
         "default_expiry_ny": default_future_expiry_ny(32, today_ny),
@@ -913,6 +917,15 @@ def api_order_check(req: OrderCheckReq):
         price_d = d(req.price)
         fees_d = d(req.total_fees)
         allow_expired = (req.mode or "NEW_TRADE").upper() == "HISTORICAL_REVIEW"
+        pledged_d = d_opt(req.already_pledged_shares)
+        if pledged_d is None and req.account_id and req.legs:
+            first_sym = next((str(l.get("symbol", "")).upper().strip() for l in req.legs if l.get("symbol")), "")
+            if first_sym:
+                conn = _conn()
+                try:
+                    pledged_d = get_pledged_short_call_shares(conn, req.account_id, first_sym)
+                finally:
+                    conn.close()
         payoff = compute_payoff(
             legs=req.legs,
             net_option_price=price_d,
@@ -924,6 +937,9 @@ def api_order_check(req: OrderCheckReq):
             far_leg_assumption=req.far_leg_assumption,
             allow_expired=allow_expired,
             settlement_session=req.settlement_session,
+            intended_strategy=req.intended_strategy,
+            already_pledged_shares=pledged_d,
+            reserve_shares_floor=d_opt(req.reserve_shares_floor),
         )
         intent_check = compare_intent_vs_actual(
             req.intended_strategy,

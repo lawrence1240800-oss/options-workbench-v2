@@ -284,6 +284,42 @@ def _contract_key(symbol: str, expiry: Optional[str], structure: str, legs: List
     return f"{symbol.upper()}|{expiry or 'MULTI'}|{leg_sig}"
 
 
+def get_pledged_short_call_shares(conn: sqlite3.Connection, account_id: str, symbol: str) -> Decimal:
+    """Calculate total equity shares already pledged to open uncovered Short Call legs in the same account & symbol.
+    Standard Bear Call Spreads (paired with protective Long Call in the same trade) pledge 0 stock shares.
+    """
+    sym = (symbol or "").upper().strip()
+    if not account_id or not sym:
+        return ZERO
+    rows = conn.execute(
+        "SELECT id FROM trades WHERE account_id = ? AND UPPER(symbol) = ? AND status IN ('OPEN', 'PARTIAL')",
+        (account_id, sym),
+    ).fetchall()
+    total_pledged = ZERO
+    for row in rows:
+        tid = row["id"]
+        rem_row = conn.execute(
+            "SELECT COALESCE(SUM(CAST(remaining_qty AS REAL)), 0) AS q FROM position_lots WHERE trade_id = ? AND status = 'OPEN'",
+            (tid,),
+        ).fetchone()
+        rem_qty = d(rem_row["q"], ZERO) if rem_row else ZERO
+        if rem_qty <= ZERO:
+            continue
+        legs = conn.execute("SELECT * FROM contract_legs WHERE trade_id = ?", (tid,)).fetchall()
+        short_c = sum(
+            (d(l["ratio"], ZERO) * d(l["multiplier"], Decimal("100")) * rem_qty)
+            for l in legs
+            if l["asset_class"] == "OPTION" and l["right"] == "CALL" and l["side"] == "SELL"
+        )
+        long_c = sum(
+            (d(l["ratio"], ZERO) * d(l["multiplier"], Decimal("100")) * rem_qty)
+            for l in legs
+            if l["asset_class"] == "OPTION" and l["right"] == "CALL" and l["side"] == "BUY"
+        )
+        total_pledged += max(ZERO, short_c - long_c)
+    return total_pledged
+
+
 def open_trade(
     conn: sqlite3.Connection,
     account_id: str,
@@ -366,13 +402,20 @@ def open_trade(
         net_cf = q2(gross_cf - fees_d)
         cash_fee_entry = -fees_d
 
-    # Recognize strategy independently
+    # Recognize strategy independently (including already-pledged shares in same account + symbol)
+    already_pledged = get_pledged_short_call_shares(conn, account_id, sym)
     recognized = recognize_strategy(
         legs,
         verified_cash=verified_cash,
         verified_stock_shares=verified_stock_shares,
         sets=qty_d,
+        intended_strategy=intended_strategy,
+        already_pledged_shares=already_pledged,
     )
+    if recognized.get("physical_delivery_conflict"):
+        raise ValueError(
+            f"禁止入帳：{sym} 屬歐式現金結算指數期權，不可建立實物正股交收之 Covered Call／持股策略，請改用股票或 ETF 標的。"
+        )
     strat_code = strategy_code_override or recognized["strategy_code"]
     strat_name = STRATEGY_BY_ID.get(strat_code, {}).get("name_zh", recognized["strategy_name"])
     settlement_style = recognized.get("settlement_style") or infer_settlement_style(sym)

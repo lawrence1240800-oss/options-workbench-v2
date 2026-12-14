@@ -36,6 +36,7 @@ STRATEGY_CATALOG: List[Dict[str, Any]] = [
         "reserve_rule": "行使價 × 乘數 × 張數（接貨預留）",
         "test_ids": ["T08", "S02-OK", "S02-ERR"],
         "is_tutor_grid": True,
+        "default_symbol": "NVDA",
         "default_legs": [
             {"asset_class": "OPTION", "right": "PUT", "side": "SELL", "open_action": "STO", "strike": "100", "ratio": "1", "multiplier": "100"}
         ],
@@ -205,6 +206,7 @@ STRATEGY_CATALOG: List[Dict[str, Any]] = [
         "reserve_rule": "持股成本記一次＋疊加保護性 Put 支出",
         "test_ids": ["T12", "S12-OK", "S12-ERR"],
         "is_tutor_grid": True,
+        "default_symbol": "NVDA",
         "default_legs": [
             {"asset_class": "STOCK", "right": "STOCK", "side": "BUY", "open_action": "BUY", "strike": "100", "ratio": "100", "multiplier": "1"},
             {"asset_class": "OPTION", "right": "PUT", "side": "BUY", "open_action": "BTO", "strike": "95", "ratio": "1", "multiplier": "100"},
@@ -222,6 +224,7 @@ STRATEGY_CATALOG: List[Dict[str, Any]] = [
         "reserve_rule": "持股成本記一次＋疊加淨保護支出（Covered Call 鎖定股數不重扣本金）",
         "test_ids": ["T11", "S13-OK", "S13-ERR"],
         "is_tutor_grid": True,
+        "default_symbol": "NVDA",
         "default_legs": [
             {"asset_class": "STOCK", "right": "STOCK", "side": "BUY", "open_action": "BUY", "strike": "100", "ratio": "100", "multiplier": "1"},
             {"asset_class": "OPTION", "right": "PUT", "side": "BUY", "open_action": "BTO", "strike": "95", "ratio": "1", "multiplier": "100"},
@@ -240,6 +243,7 @@ STRATEGY_CATALOG: List[Dict[str, Any]] = [
         "reserve_rule": "Put 階段預留接貨額；接貨後解除 Put 預留並記持股成本，Covered Call 鎖定股數不重扣",
         "test_ids": ["T08", "S14-OK", "S14-ERR"],
         "is_tutor_grid": True,
+        "default_symbol": "NVDA",
         "default_legs": [
             {"asset_class": "OPTION", "right": "PUT", "side": "SELL", "open_action": "STO", "strike": "100", "ratio": "1", "multiplier": "100"}
         ],
@@ -255,27 +259,46 @@ EXTRA_TEMPLATES: List[Dict[str, Any]] = [
         "name_en": "Covered Call",
         "category": "L7 課堂獨立入口",
         "cashflow_type": "CREDIT",
-        "iv_hint": "持有足夠正股（每張 100 股）",
-        "risk_summary": "鎖定相應可交股數，不重扣股票本金；須核對是否會令持股低於底線（如保留 100 股 TQQQ）",
+        "iv_hint": "持有足夠正股（每張 100 股，不可用於 XSP 現金結算指數）",
+        "risk_summary": "鎖定相應可交股數，不重扣股票本金；嚴格區分「組合內模擬股數」與「戶口已核實可交股數」（絕不相加）",
         "reserve_rule": "持股成本記一次；超賣部分標記裸 Call 上行無限風險",
-        "test_ids": ["T08", "T10"],
+        "test_ids": ["T08", "T10", "A01", "A02", "A03", "A04", "A05", "A06"],
         "is_tutor_grid": False,
+        "default_symbol": "NVDA",
         "default_legs": [
             {"asset_class": "STOCK", "right": "STOCK", "side": "BUY", "open_action": "BUY", "strike": "100", "ratio": "100", "multiplier": "1"},
             {"asset_class": "OPTION", "right": "CALL", "side": "SELL", "open_action": "STO", "strike": "105", "ratio": "1", "multiplier": "100"},
         ],
     },
     {
-        "id": "PERSONAL_MC_2_1",
-        "excel_cell": "個人範本（未核實為導師統一定義）",
-        "name_zh": "麥記全餐（個人 2:1 範本）",
-        "name_en": "Personal 2:1 Combo (2 Short Put + 1 Short Call)",
-        "category": "個人策略範本",
+        "id": "MC_FULL_MEAL",
+        "excel_cell": "原圖持股策略（麥記全餐）",
+        "name_zh": "麥記全餐（持股備兌 Call＋可選現金擔保 Put）",
+        "name_en": "McMeal Strategy (Stock + Covered Call + Optional CSP)",
+        "category": "持股收租與低位增持策略",
         "cashflow_type": "CREDIT",
-        "iv_hint": "個案參考：NVDA 2 張 Short Put + 1 張 Short Call @ 155（日期／報價／持股／費用不預填）",
+        "iv_hint": "教學示例 200/300 股：先以 100 股覆蓋 1 張 Short Call，Short Put 預設 0 張按現金意願另加",
+        "risk_summary": "由已有正股出發（已指派舊 Put 不再列未平倉）；教材參考：成本+$3–5、10–25 日、不主動 Roll（非強制條件，仍須留意提前指派）。不可用未來可能接到的 Put 股份覆蓋今日 Short Call。",
+        "reserve_rule": "持股成本、Short Call 權利金與可選 Short Put 接貨現金分開列示；止賺計算明確標示僅針對平倉期權腿",
+        "test_ids": ["A10", "A11"],
+        "is_tutor_grid": False,
+        "default_symbol": "NVDA",
+        "default_legs": [
+            {"asset_class": "STOCK", "right": "STOCK", "side": "BUY", "open_action": "BUY", "strike": "100", "ratio": "200", "multiplier": "1"},
+            {"asset_class": "OPTION", "right": "CALL", "side": "SELL", "open_action": "STO", "strike": "105", "ratio": "1", "multiplier": "100"},
+        ],
+    },
+    {
+        "id": "PERSONAL_MC_2_1",
+        "excel_cell": "個人範本（保留舊 ID 相容）",
+        "name_zh": "個人 2:1 雙賣（2 Short Put + 1 Short Call）",
+        "name_en": "Personal 2:1 Short Combo (2 Short Put + 1 Short Call)",
+        "category": "個人雙賣範本（非麥記全餐持股版）",
+        "cashflow_type": "CREDIT",
+        "iv_hint": "個案參考：NVDA 2 張 Short Put + 1 張 Short Call @ 155（零持股時 Call 缺 100 股屬裸賣）",
         "risk_summary": "持股不足時 Short Call 屬裸賣上行損失無上限；兩張 Put 獨立計接貨責任（200 股 = $31,000），不可假設將來接貨覆蓋現有 Short Call",
         "reserve_rule": "Put 接貨額與裸 Call 風險缺口獨立列示，須核對券商保證金",
-        "test_ids": ["T10"],
+        "test_ids": ["T10", "A12"],
         "is_tutor_grid": False,
         "default_symbol": "NVDA",
         "default_legs": [
@@ -491,13 +514,18 @@ DEFAULT_RULE_CARDS: List[Dict[str, Any]] = [
 CASH_EUROPEAN_SYMBOLS = {"XSP", "SPX", "SPXW", "NDX", "RUT", "VIX"}
 AM_SETTLED_SYMBOLS = {"SPX", "NDX", "RUT", "VIX"}
 PM_SETTLED_INDEX_SYMBOLS = {"XSP", "SPXW"}
+KNOWN_EQUITY_ETF_SYMBOLS = {
+    "SPY", "QQQ", "IWM", "DIA", "TQQQ", "NVDA", "AAPL", "MSFT", "AMZN", "META", "GOOGL", "TSLA",
+    "QLD", "SSO", "SOXL", "UPRO", "NVDL", "TSLL", "TEST",
+}
 LEVERAGED_2X_ETFS = {"QLD", "SSO", "USD", "TQQQ", "SOXL", "UPRO", "NVDL", "TSLL"}
+PHYSICAL_DELIVERY_STRATEGIES = {"L7_COVERED_CALL", "S12", "S13", "S14", "MC_FULL_MEAL", "ASSIGNMENT_READY", "KEEP_SHARES"}
 
 LEG_TOKEN_RE = re.compile(r"^(SHORT|LONG|BUY|SELL)_(\d+(?:\.\d+)?)(P|C)$", re.IGNORECASE)
 
 
 def infer_settlement_style(symbol: str, explicit: Optional[str] = None) -> str:
-    if explicit and explicit.upper() in ("PHYSICAL", "CASH_EUROPEAN", "CASH_AMERICAN"):
+    if explicit and explicit.upper() in ("PHYSICAL", "CASH_EUROPEAN", "CASH_AMERICAN", "UNKNOWN"):
         return explicit.upper()
     sym = (symbol or "").upper().strip()
     if sym in CASH_EUROPEAN_SYMBOLS:
@@ -516,10 +544,72 @@ def infer_settlement_session(symbol: str, explicit: Optional[str] = None) -> str
         return "AM"
     if sym in PM_SETTLED_INDEX_SYMBOLS:
         return "PM"
-    # Standard US equity / ETF options settle PM, but unknown/unlisted symbols require manual check
-    if sym in {"SPY", "QQQ", "IWM", "DIA", "TQQQ", "NVDA", "AAPL", "MSFT", "AMZN", "META", "GOOGL", "TSLA", "TEST"}:
+    if sym in KNOWN_EQUITY_ETF_SYMBOLS:
         return "PM"
     return "UNKNOWN"
+
+
+def get_contract_spec(
+    symbol: str,
+    explicit_settlement: Optional[str] = None,
+    explicit_session: Optional[str] = None,
+    is_standard: bool = True,
+    explicit_deliverable_shares: Optional[Decimal] = None,
+    quote_multiplier: Decimal = Decimal("100"),
+) -> Dict[str, Any]:
+    """Unified contract specification registry separating settlement style, exercise style,
+    AM/PM session, quote multiplier, and deliverable asset/shares.
+    Never guesses unknown symbol specifications from ticker format.
+    """
+    sym = (symbol or "").upper().strip()
+    if not is_standard:
+        return {
+            "symbol": sym,
+            "settlement_style": explicit_settlement or ("CASH_EUROPEAN" if sym in CASH_EUROPEAN_SYMBOLS else "UNKNOWN"),
+            "exercise_style": "EUROPEAN" if sym in CASH_EUROPEAN_SYMBOLS else "UNKNOWN",
+            "settlement_session": infer_settlement_session(sym, explicit_session),
+            "quote_multiplier": str(quote_multiplier),
+            "deliverable_type": "ADJUSTED_MANUAL",
+            "deliverable_shares_per_contract": str(explicit_deliverable_shares) if explicit_deliverable_shares is not None else None,
+            "spec_verified": False,
+            "note": "調整／非標準合約（可能含現金成分或非 100 股交付），須按交易所／券商正式調整公告人工核實。",
+        }
+    if sym in CASH_EUROPEAN_SYMBOLS:
+        return {
+            "symbol": sym,
+            "settlement_style": "CASH_EUROPEAN",
+            "exercise_style": "EUROPEAN",
+            "settlement_session": infer_settlement_session(sym, explicit_session),
+            "quote_multiplier": str(quote_multiplier),
+            "deliverable_type": "CASH_INDEX",
+            "deliverable_shares_per_contract": "0",
+            "spec_verified": True,
+            "note": f"{sym} 屬歐式現金結算指數期權（無實體股票交付、無提前指派、不會新增或減少正股持倉）。",
+        }
+    if sym in KNOWN_EQUITY_ETF_SYMBOLS:
+        deliv = explicit_deliverable_shares if explicit_deliverable_shares is not None else Decimal("100")
+        return {
+            "symbol": sym,
+            "settlement_style": explicit_settlement or "PHYSICAL",
+            "exercise_style": "AMERICAN",
+            "settlement_session": infer_settlement_session(sym, explicit_session),
+            "quote_multiplier": str(quote_multiplier),
+            "deliverable_type": "EQUITY_SHARES",
+            "deliverable_shares_per_contract": str(deliv),
+            "spec_verified": True,
+            "note": f"{sym} 屬美式實物交收美股／ETF 期權（標準每張交付 {int(deliv)} 股，留意提前指派與除息）。",
+        }
+    return {
+        "symbol": sym,
+        "settlement_style": explicit_settlement or "UNKNOWN",
+        "exercise_style": "UNKNOWN",
+        "settlement_session": infer_settlement_session(sym, explicit_session),
+        "quote_multiplier": str(quote_multiplier),
+        "deliverable_type": "UNKNOWN",
+        "deliverable_shares_per_contract": str(explicit_deliverable_shares) if explicit_deliverable_shares is not None else None,
+        "spec_verified": False,
+        "note": f"標的 {sym or '未填'} 合約結算方式、行使方式及每張交付物未確認，系統不憑代號格式猜測，請人工核對券商合約規格。",
+    }
 
 
 def parse_structure_code(structure: str, symbol: str, expiry: Optional[str], multiplier: Decimal = Decimal("100")) -> List[Dict[str, Any]]:
@@ -610,11 +700,15 @@ def recognize_strategy(
     sets: Decimal = Decimal("1"),
     dte: Optional[int] = None,
     settlement_session: Optional[str] = None,
+    intended_strategy: Optional[str] = None,
+    already_pledged_shares: Optional[Decimal] = None,
+    reserve_shares_floor: Optional[Decimal] = None,
 ) -> Dict[str, Any]:
-    """Unified Strategy Recognition Engine.
-    Independently recognizes actual option/stock structure from legs.
-    Never modifies actual legs based on user intent.
-    Checks: symbol, expiry, strike order, ratio, multiplier, Long/Short, Call/Put, Opening/Closing.
+    """Unified Strategy Recognition Engine (V2.2).
+    - Separates simulated combo stock legs from verified account deliverable shares (NEVER adds them together!).
+    - Applies `sets` ONCE to per-set combo legs; NEVER multiplies verified account total by `sets`.
+    - Enforces contract specifications (e.g., XSP cash-settled index forbids physical stock delivery).
+    - Separates authentic 麥記全餐 (MC_FULL_MEAL) from Personal 2:1 combo (PERSONAL_MC_2_1).
     """
     warnings: List[str] = []
     if not legs:
@@ -625,8 +719,10 @@ def recognize_strategy(
             "cashflow_hint": "UNKNOWN",
             "has_unbounded_risk": False,
             "is_standard_combo": False,
-            "settlement_style": "PHYSICAL",
+            "settlement_style": "UNKNOWN",
             "settlement_session": "UNKNOWN",
+            "contract_spec": get_contract_spec(""),
+            "physical_delivery_conflict": False,
             "has_closing_legs": False,
             "mixed_open_close": False,
             "warnings": ["尚未輸入任何合約腿"],
@@ -644,17 +740,35 @@ def recognize_strategy(
     if mixed_open_close:
         warnings.append("偵測到同時混有開倉（BTO/STO）及平倉（BTC/STC）動作，請核對每腿開平方向。")
 
-    # Check non-standard contracts or mixed symbols/multipliers
-    symbols = {str(l.get("symbol", "")).upper() for l in legs if l.get("symbol")}
+    # Check symbols, non-standard contracts, multipliers, expiries, contract specs
+    symbols = {str(l.get("symbol", "")).upper().strip() for l in legs if l.get("symbol")}
     non_standard = any(l.get("is_standard") is False for l in opt_legs)
     multipliers = {d(l.get("multiplier", 100), Decimal("100")) for l in opt_legs}
     expiries = {l.get("expiry") for l in opt_legs if l.get("expiry")}
+    primary_symbol = next(iter(symbols), "")
+    primary_mult = next(iter(multipliers), Decimal("100"))
+    explicit_deliv = None
+    for l in opt_legs:
+        if l.get("deliverable_shares") not in (None, ""):
+            explicit_deliv = d(l["deliverable_shares"])
+            break
+
+    contract_spec = get_contract_spec(
+        primary_symbol,
+        explicit_settlement=opt_legs[0].get("settlement_style") if opt_legs else None,
+        explicit_session=settlement_session,
+        is_standard=not non_standard,
+        explicit_deliverable_shares=explicit_deliv,
+        quote_multiplier=primary_mult,
+    )
+    settlement_style = contract_spec["settlement_style"]
+    sess = contract_spec["settlement_session"]
     settlements = {infer_settlement_style(str(l.get("symbol", "")), l.get("settlement_style")) for l in opt_legs}
 
     if len(symbols) > 1:
         warnings.append("包含多個不同標的，不套用標準單一標的組合公式。")
     if non_standard:
-        warnings.append("包含非標準／調整合約，須以券商實際規格與保證金為準，阻止普通價差推算。")
+        warnings.append("包含非標準／調整合約，須以交易所／券商正式調整條款核實交付物及保證金，已阻止普通價差推算。")
     if len(multipliers) > 1:
         warnings.append("各腿合約乘數不一致，不可當作標準等量組合。")
     if any(m <= ZERO for m in multipliers):
@@ -662,12 +776,21 @@ def recognize_strategy(
     if len(settlements) > 1:
         warnings.append("各腿交割方式不一致，請核對合約規格。")
 
-    primary_symbol = next(iter(symbols), "")
-    settlement_style = next(iter(settlements), infer_settlement_style(primary_symbol))
-    sess = infer_settlement_session(primary_symbol, settlement_session)
-    if settlement_style == "CASH_EUROPEAN":
-        sess_note = "AM 早上開市結算（通常於前一日收市停交易）" if sess == "AM" else ("PM 收市結算（留意 16:00/16:15 ET 截單差異）" if sess == "PM" else "結算時段（AM/PM）未確認，請人工核對券商規格")
-        warnings.append(f"{primary_symbol or '指數期權'} 屬歐式現金結算（無提前指派，到期以現金結算，不會新增正股持倉；{sess_note}）。")
+    # P0 XSP / Cash-Settled Index vs Physical Stock Delivery Conflict Check
+    is_cash_index = settlement_style == "CASH_EUROPEAN"
+    physical_delivery_conflict = is_cash_index and (
+        len(stk_legs) > 0 or (intended_strategy in PHYSICAL_DELIVERY_STRATEGIES)
+    )
+
+    if is_cash_index:
+        sess_note = "AM 開市結算（通常於前一日收市停交易）" if sess == "AM" else ("PM 收市結算（留意 16:00/16:15 ET 截單差異）" if sess == "PM" else "結算時段未確認，請人工核對券商規格")
+        warnings.append(f"{primary_symbol or '指數期權'} 屬歐式現金結算（無實體正股、無提前指派、不會接收或交付 100 股；{sess_note}）。")
+        if physical_delivery_conflict:
+            warnings.append(
+                f"禁止實物交收流程：{primary_symbol} 為現金結算指數期權，不可配搭正股腿、Covered Call、接股型 Wheel 或麥記全餐。請改選股票／ETF 標的（例如 NVDA），系統不會靜默修改你的標的。"
+            )
+    elif settlement_style == "UNKNOWN" and opt_legs:
+        warnings.append(contract_spec["note"])
     elif opt_legs:
         warnings.append(f"{primary_symbol or '美股／ETF'} 屬美式實物交收（留意提前指派、除息、到期夾腿、最後交易時間及 AM/PM 結算）。")
 
@@ -675,57 +798,149 @@ def recognize_strategy(
         if any(l.get("right") == "PUT" and l.get("side") == "SELL" for l in opt_legs):
             warnings.append("教材警示（L8）：2 倍／槓桿 ETF 長天期 Short Put 超過 90 DTE，請注意槓桿耗損與基金存續風險。")
 
-    # Stock coverage calculation (existing verified shares + stock legs inside combo)
-    combo_stock_shares = sum(
-        (d(l.get("ratio", 1), ZERO) * d(l.get("multiplier", 1), Decimal("1")) * (Decimal("1") if l.get("side") == "BUY" else Decimal("-1")) * sets)
+    # ---------- P0 STRICTLY SEPARATED STOCK COVERAGE ENGINE (NEVER DOUBLE-COUNT!) ----------
+    # 1. Simulated combo stock shares (per-set vs total; `sets` applied ONCE)
+    sim_stock_per_set = sum(
+        (d(l.get("ratio", 1), ZERO) * d(l.get("multiplier", 1), Decimal("1")) * (Decimal("1") if l.get("side") == "BUY" else Decimal("-1")))
         for l in stk_legs
     )
-    total_available_shares = (verified_stock_shares or ZERO) + max(ZERO, combo_stock_shares)
+    sim_combo_stock_shares = max(ZERO, sim_stock_per_set * sets)
 
-    # Check Short Call coverage independently (never treat cash or future Put assignment as Call coverage!)
-    short_call_shares_needed = sum(
-        (d(l.get("ratio", 1), ZERO) * d(l.get("multiplier", 100), Decimal("100")) * sets)
+    # 2. Account verified deliverable shares (account TOTAL for this symbol; NEVER multiplied by `sets`, NEVER added to sim_combo_stock_shares!)
+    already_pledged = max(ZERO, already_pledged_shares or ZERO)
+    unpledged_verified_shares = (
+        max(ZERO, verified_stock_shares - already_pledged) if verified_stock_shares is not None else None
+    )
+
+    # 3. Deliverable shares per option contract (separated from quote multiplier!)
+    def _deliv_per_ct(leg: Dict[str, Any]) -> Decimal:
+        if leg.get("deliverable_shares") not in (None, ""):
+            return d(leg["deliverable_shares"], Decimal("100"))
+        if is_cash_index:
+            return ZERO
+        spec_d = contract_spec.get("deliverable_shares_per_contract")
+        if spec_d is not None:
+            return d(spec_d, Decimal("100"))
+        # For unknown symbol equity estimation, use quote multiplier as conservative share risk estimate while flagging unverified
+        return d(leg.get("multiplier", 100), Decimal("100"))
+
+    short_call_contracts = sum(
+        (d(l.get("ratio", 1), ZERO) * sets)
         for l in opt_legs
         if l.get("right") == "CALL" and l.get("side") == "SELL"
     )
-    long_call_shares_same_or_later = sum(
-        (d(l.get("ratio", 1), ZERO) * d(l.get("multiplier", 100), Decimal("100")) * sets)
+    protective_long_call_contracts = sum(
+        (d(l.get("ratio", 1), ZERO) * sets)
         for l in opt_legs
         if l.get("right") == "CALL" and l.get("side") == "BUY"
     )
+    uncovered_call_contracts_by_long_call = max(ZERO, short_call_contracts - protective_long_call_contracts)
 
-    covered_call_shares = min(total_available_shares, short_call_shares_needed)
-    uncovered_call_shares_by_stock = max(ZERO, short_call_shares_needed - total_available_shares)
-    net_naked_call_shares = max(ZERO, short_call_shares_needed - total_available_shares - long_call_shares_same_or_later)
+    short_call_shares_needed = sum(
+        (d(l.get("ratio", 1), ZERO) * _deliv_per_ct(l) * sets)
+        for l in opt_legs
+        if l.get("right") == "CALL" and l.get("side") == "SELL"
+    )
+    protective_long_call_shares = sum(
+        (d(l.get("ratio", 1), ZERO) * _deliv_per_ct(l) * sets)
+        for l in opt_legs
+        if l.get("right") == "CALL" and l.get("side") == "BUY"
+    )
+    short_call_uncovered_by_long_call = max(ZERO, short_call_shares_needed - protective_long_call_shares)
 
-    # Check Short Put assignment obligation independently
+    # Independent comparison 1: Simulation combo stock leg vs Short Call needed
+    sim_covered_call_shares = min(sim_combo_stock_shares, short_call_uncovered_by_long_call)
+    sim_shortfall_shares = max(ZERO, short_call_uncovered_by_long_call - sim_combo_stock_shares)
+
+    # Independent comparison 2: Actual verified account shares (net of already pledged) vs Short Call needed
+    if unpledged_verified_shares is not None:
+        actual_covered_call_shares: Optional[Decimal] = min(unpledged_verified_shares, short_call_uncovered_by_long_call)
+        actual_shortfall_shares: Optional[Decimal] = max(ZERO, short_call_uncovered_by_long_call - unpledged_verified_shares)
+        actual_coverage_status = "COVERED" if actual_shortfall_shares == ZERO else "INSUFFICIENT"
+    else:
+        actual_covered_call_shares = None
+        actual_shortfall_shares = None
+        actual_coverage_status = "UNVERIFIED"
+
+    # Effective conservative uncovered call shares (NEVER sums sim + verified!)
+    if len(stk_legs) > 0:
+        effective_shortfall = max(sim_shortfall_shares, actual_shortfall_shares) if actual_shortfall_shares is not None else sim_shortfall_shares
+        effective_covered = min(sim_covered_call_shares, actual_covered_call_shares) if actual_covered_call_shares is not None else sim_covered_call_shares
+    else:
+        effective_shortfall = actual_shortfall_shares if actual_shortfall_shares is not None else short_call_uncovered_by_long_call
+        effective_covered = actual_covered_call_shares if actual_covered_call_shares is not None else ZERO
+
+    sim_only_assumption = (
+        len(stk_legs) > 0
+        and short_call_uncovered_by_long_call > ZERO
+        and sim_shortfall_shares == ZERO
+        and actual_coverage_status in ("UNVERIFIED", "INSUFFICIENT")
+    )
+
+    # Unbounded upside risk: either uncovered equity Short Call shares OR uncovered cash-index Short Call contracts
+    net_naked_call_shares = effective_shortfall
+    has_unbounded_risk = (net_naked_call_shares > ZERO) or (is_cash_index and uncovered_call_contracts_by_long_call > ZERO)
+
+    # Check Short Put obligation independently (NEVER offset Short Call with future Put assignment!)
     short_put_assignment_cash = sum(
         (d(l.get("strike", 0), ZERO) * d(l.get("ratio", 1), ZERO) * d(l.get("multiplier", 100), Decimal("100")) * sets)
         for l in opt_legs
         if l.get("right") == "PUT" and l.get("side") == "SELL"
     )
-    short_put_shares = sum(
-        (d(l.get("ratio", 1), ZERO) * d(l.get("multiplier", 100), Decimal("100")) * sets)
+    short_put_shares = ZERO if is_cash_index else sum(
+        (d(l.get("ratio", 1), ZERO) * _deliv_per_ct(l) * sets)
         for l in opt_legs
         if l.get("right") == "PUT" and l.get("side") == "SELL"
     )
+    cash_shortfall = (
+        max(ZERO, short_put_assignment_cash - verified_cash)
+        if (verified_cash is not None and short_put_assignment_cash > ZERO)
+        else None
+    )
 
     coverage = {
-        "available_stock_shares": str(total_available_shares),
+        "sets": str(sets),
+        "sim_stock_per_set": str(max(ZERO, sim_stock_per_set)),
+        "sim_combo_stock_shares": str(sim_combo_stock_shares),
+        "verified_account_shares": str(verified_stock_shares) if verified_stock_shares is not None else None,
+        "already_pledged_shares": str(already_pledged),
+        "unpledged_verified_shares": str(unpledged_verified_shares) if unpledged_verified_shares is not None else None,
+        "available_stock_shares": str(unpledged_verified_shares if unpledged_verified_shares is not None else sim_combo_stock_shares),
         "short_call_shares_needed": str(short_call_shares_needed),
-        "covered_call_shares": str(covered_call_shares),
-        "uncovered_call_shares_by_stock": str(uncovered_call_shares_by_stock),
+        "protective_long_call_shares": str(protective_long_call_shares),
+        "sim_covered_call_shares": str(sim_covered_call_shares),
+        "sim_shortfall_shares": str(sim_shortfall_shares),
+        "actual_covered_call_shares": str(actual_covered_call_shares) if actual_covered_call_shares is not None else None,
+        "actual_shortfall_shares": str(actual_shortfall_shares) if actual_shortfall_shares is not None else None,
+        "actual_coverage_status": actual_coverage_status,
+        "sim_only_assumption": sim_only_assumption,
+        "covered_call_shares": str(effective_covered),
+        "uncovered_call_shares_by_stock": str(effective_shortfall),
         "net_naked_call_shares": str(net_naked_call_shares),
         "short_put_shares_if_assigned": str(short_put_shares),
         "short_put_assignment_cash": str(q2(short_put_assignment_cash)),
+        "cash_shortfall": str(q2(cash_shortfall)) if cash_shortfall is not None else None,
         "cash_secured_verified": (verified_cash is not None and verified_cash >= short_put_assignment_cash) if short_put_assignment_cash > ZERO else None,
     }
 
-    has_unbounded_risk = net_naked_call_shares > ZERO
-    if has_unbounded_risk:
-        warnings.append(
-            f"裸賣 Call 警示：欠缺 {int(net_naked_call_shares)} 股可交正股（或對應保護性長 Call），上行虧損理論無上限，必須核對券商保證金！"
-        )
+    if not physical_delivery_conflict:
+        if is_cash_index and uncovered_call_contracts_by_long_call > ZERO:
+            warnings.append(
+                f"裸賣指數 Call 警示：有 {int(uncovered_call_contracts_by_long_call)} 張 Short Call 無對應保護長 Call，上行現金結算虧損理論無上限，必須核對券商保證金！"
+            )
+        elif net_naked_call_shares > ZERO:
+            if len(stk_legs) > 0 and sim_shortfall_shares == ZERO and actual_shortfall_shares is not None and actual_shortfall_shares > ZERO:
+                warnings.append(
+                    f"實際持股不足（模擬假設與實際分離）：組合模擬填入 {int(sim_combo_stock_shares)} 股，但戶口已核實可交股數僅 {int(unpledged_verified_shares)} 股（需 {int(short_call_shares_needed)} 股），實際欠 {int(actual_shortfall_shares)} 股！不得宣稱實際已覆蓋。"
+                )
+            else:
+                warnings.append(
+                    f"裸賣 Call 警示：欠缺 {int(net_naked_call_shares)} 股可交正股（或對應保護性長 Call），上行虧損理論無上限，必須核對券商保證金！"
+                )
+        elif sim_only_assumption and actual_coverage_status == "UNVERIFIED":
+            warnings.append(
+                f"模擬假設提示：組合內填入 {int(sim_combo_stock_shares)} 股正股，但尚未填寫「戶口已核實可交持股數」，實際持股覆蓋仍屬未確認。"
+            )
 
     def _result(
         code: str,
@@ -746,18 +961,24 @@ def recognize_strategy(
             "is_multi_expiry": is_multi_expiry,
             "settlement_style": settlement_style,
             "settlement_session": sess,
+            "contract_spec": contract_spec,
+            "physical_delivery_conflict": physical_delivery_conflict,
             "has_closing_legs": has_closing_legs,
             "mixed_open_close": mixed_open_close,
             "warnings": warnings,
             "coverage": coverage,
         }
 
+    # Immediate stop on XSP / cash-settled index physical-delivery conflict (A06)
+    if physical_delivery_conflict:
+        return _result("CUSTOM", f"{primary_symbol} 現金結算不可配搭實物交收", "Cash-Settled Physical Conflict", "UNKNOWN", False, is_multi_expiry=len(expiries) > 1, unbounded=False)
+
     # If mixed symbols or invalid/mixed multipliers or mixed open/close -> do NOT force a standard strategy
     if len(symbols) > 1 or len(multipliers) > 1 or any(m <= ZERO for m in multipliers) or mixed_open_close:
         warnings.append("未能確認標準組合（請核對標的、乘數與開平方向），標示為「自訂組合／待核對」。")
         return _result("CUSTOM", "自訂組合／待核對", "Custom / Unverified", "UNKNOWN", False, is_multi_expiry=len(expiries) > 1)
 
-    # Check Personal 2:1 Template (麥記全餐: 2 Short Put + 1 Short Call, same expiry)
+    # Check Personal 2:1 Template (保留舊 ID PERSONAL_MC_2_1，改顯示為「個人 2:1 雙賣」)
     if (
         len(opt_legs) == 2
         and len(stk_legs) == 0
@@ -771,39 +992,81 @@ def recognize_strategy(
             c_ratio = d(calls_s[0].get("ratio", 1))
             if p_ratio == Decimal("2") and c_ratio == Decimal("1"):
                 warnings.append(
-                    f"個人 2:1 範本（未核實為導師統一定義）：Put 接貨責任為 {int(short_put_shares)} 股（需現金 ${q2(short_put_assignment_cash)}）；"
-                    "Short Call 交貨責任獨立核對，不可假設將來 Put 接貨等於現時有股票覆蓋。"
+                    f"個人 2:1 雙賣（與原圖麥記全餐分開）：Put 接貨責任為 {int(short_put_shares)} 股（需現金 ${q2(short_put_assignment_cash)}）；"
+                    "Short Call 交貨責任獨立核對，不可假設將來 Put 接貨抵銷今日 Short Call。"
                 )
-                return _result("PERSONAL_MC_2_1", "麥記全餐（個人 2:1 範本）", "Personal 2:1 Combo", "CREDIT", False)
+                return _result("PERSONAL_MC_2_1", "個人 2:1 雙賣（2 Short Put + 1 Short Call）", "Personal 2:1 Short Combo", "CREDIT", False)
 
-    # Check Stock + Options strategies (S12 Protective Put, S13 Collar, L7 Covered Call)
+    # Check Stock + Options strategies (MC_FULL_MEAL, L7_COVERED_CALL, S12 Protective Put, S13 Collar)
     if len(stk_legs) == 1 and stk_legs[0].get("side") == "BUY" and not non_standard:
         if len(opt_legs) == 1:
             leg = opt_legs[0]
             if leg.get("right") == "PUT" and leg.get("side") == "BUY":
-                protected_shares = d(leg.get("ratio", 1)) * d(leg.get("multiplier", 100)) * sets
-                unprotected = max(ZERO, total_available_shares - protected_shares)
-                coverage["protected_shares"] = str(min(total_available_shares, protected_shares))
+                protected_shares = d(leg.get("ratio", 1)) * _deliv_per_ct(leg) * sets
+                unprotected = max(ZERO, sim_combo_stock_shares - protected_shares)
+                coverage["protected_shares"] = str(min(sim_combo_stock_shares, protected_shares))
                 coverage["unprotected_shares"] = str(unprotected)
                 if unprotected > ZERO:
                     warnings.append(f"有 {int(unprotected)} 股未受 Put 保護。")
                 return _result("S12", "Protective Put 保護性認沽", "Protective Put", "DEBIT", True, unbounded=False)
             if leg.get("right") == "CALL" and leg.get("side") == "SELL":
-                if uncovered_call_shares_by_stock > ZERO:
+                if sim_shortfall_shares > ZERO:
                     warnings.append(
-                        f"首 {int(covered_call_shares // d(leg.get('multiplier', 100)))} 張有正股覆蓋（仍可能被指派交貨），"
-                        f"超出部分欠缺 {int(uncovered_call_shares_by_stock)} 股屬裸 Call，上行虧損無上限！"
+                        f"正股股數不足：組合內僅 {int(sim_combo_stock_shares)} 股，賣出 Call 需要 {int(short_call_shares_needed)} 股，"
+                        f"尚欠 {int(sim_shortfall_shares)} 股屬裸賣 Call，上行虧損無上限！"
                     )
-                    return _result("CUSTOM", "自訂組合／待核對（部分備兌＋裸賣 Call 欠股）", "Partial Covered / Naked Call", "CREDIT", False)
-                warnings.append("持股已覆蓋賣出 Call，但到期若升穿行使價須按行使價交貨，會令持股數量減少。")
+                    return _result("CUSTOM", "自訂組合／待核對（部分備兌＋裸賣 Call 欠股）", "Partial Covered / Naked Call", "CREDIT", False, unbounded=True)
+                if actual_shortfall_shares is not None and actual_shortfall_shares > ZERO:
+                    # Sim has enough shares, but verified account shares are short (A03, A05)!
+                    return _result(
+                        "MC_FULL_MEAL" if intended_strategy == "MC_FULL_MEAL" else "L7_COVERED_CALL",
+                        "麥記全餐（模擬假設｜實際股數不足）" if intended_strategy == "MC_FULL_MEAL" else "Covered Call 備兌認購（模擬假設｜實際股數不足）",
+                        "Covered Call (Actual Shortfall)",
+                        "CREDIT",
+                        False,
+                        unbounded=True,
+                    )
+                if intended_strategy == "MC_FULL_MEAL":
+                    rem_after_call = max(ZERO, sim_combo_stock_shares - short_call_shares_needed)
+                    warnings.append(
+                        f"麥記全餐（持股備兌 Call＋可選 Put）：共 {int(sim_combo_stock_shares)} 股，其中 {int(short_call_shares_needed)} 股覆蓋 Short Call；若 Call 被指派將剩餘 {int(rem_after_call)} 股（仍須留意美式期權提前指派風險）。"
+                    )
+                    if reserve_shares_floor is not None and rem_after_call < reserve_shares_floor:
+                        warnings.append(f"保留股數警示：若 Call 被指派將剩 {int(rem_after_call)} 股，低於你設定的保留股數底線（{int(reserve_shares_floor)} 股）！")
+                    return _result("MC_FULL_MEAL", "麥記全餐（持股備兌 Call＋可選現金擔保 Put）", "McMeal Strategy", "CREDIT", True, unbounded=False)
+                if actual_coverage_status == "COVERED":
+                    warnings.append("戶口已核實正股足夠覆蓋賣出 Call，但到期或除息前升穿行使價仍可能被指派交貨，令持股數量減少。")
                 return _result("L7_COVERED_CALL", "Covered Call 備兌認購", "Covered Call", "CREDIT", True, unbounded=False)
-        if len(opt_legs) == 2 and len(expiries) <= 1:
-            long_p = [l for l in opt_legs if l.get("right") == "PUT" and l.get("side") == "BUY"]
-            short_c = [l for l in opt_legs if l.get("right") == "CALL" and l.get("side") == "SELL"]
-            if len(long_p) == 1 and len(short_c) == 1 and d(long_p[0]["strike"]) <= d(short_c[0]["strike"]):
-                return _result("S13", "Long Collar 領口策略", "Collar", "CREDIT_OR_DEBIT", not has_unbounded_risk)
 
-    # Pure option strategies (no stock leg inside combo, though verified_stock_shares may cover Short Call)
+        if len(opt_legs) == 2:
+            long_p = [l for l in opt_legs if l.get("right") == "PUT" and l.get("side") == "BUY"]
+            short_p = [l for l in opt_legs if l.get("right") == "PUT" and l.get("side") == "SELL"]
+            short_c = [l for l in opt_legs if l.get("right") == "CALL" and l.get("side") == "SELL"]
+            # S13 Collar: Stock + Long Put + Short Call (same expiry)
+            if len(long_p) == 1 and len(short_c) == 1 and len(expiries) <= 1 and d(long_p[0]["strike"]) <= d(short_c[0]["strike"]):
+                return _result("S13", "Long Collar 領口策略", "Collar", "CREDIT_OR_DEBIT", not has_unbounded_risk)
+            # MC_FULL_MEAL with optional Short Put: Stock + Short Call + Short Put (A11!)
+            if len(short_p) == 1 and len(short_c) == 1:
+                rem_after_call = max(ZERO, sim_combo_stock_shares - short_call_shares_needed)
+                if cash_shortfall is not None and cash_shortfall > ZERO:
+                    warnings.append(
+                        f"麥記全餐 Short Put 現金不足：接貨需 ${q2(short_put_assignment_cash)}，已核實可用現金 ${q2(verified_cash)}，尚缺 ${q2(cash_shortfall)}！不可標示現金充足。"
+                    )
+                elif verified_cash is None:
+                    warnings.append(f"麥記全餐 Short Put 現金未確認：接貨需 ${q2(short_put_assignment_cash)}，請核實戶口可用現金。")
+                if reserve_shares_floor is not None and rem_after_call < reserve_shares_floor:
+                    warnings.append(f"保留股數警示：若 Call 被指派將剩 {int(rem_after_call)} 股，低於保留底線 {int(reserve_shares_floor)} 股！")
+                warnings.append("不可用未來 Put 可能接到的股份覆蓋今日 Short Call；提前指派風險須獨立留意。")
+                return _result(
+                    "MC_FULL_MEAL",
+                    "麥記全餐（持股備兌 Call＋現金擔保 Put）",
+                    "McMeal Strategy",
+                    "CREDIT",
+                    (not has_unbounded_risk) and (cash_shortfall is None or cash_shortfall == ZERO) and len(expiries) <= 1,
+                    is_multi_expiry=len(expiries) > 1,
+                )
+
+    # Pure option strategies (no stock leg inside combo)
     if len(stk_legs) == 0 and not non_standard:
         # 1-leg option strategies
         if len(opt_legs) == 1:
@@ -815,23 +1078,28 @@ def recognize_strategy(
             if right == "PUT" and side == "BUY":
                 return _result("S06", "Long Put 買入認沽", "Long Put", "DEBIT", True, unbounded=False)
             if right == "PUT" and side == "SELL":
+                if is_cash_index:
+                    warnings.append(
+                        f"現金結算指數 Short Put（{primary_symbol}）：無接股、無提前指派，按指數跌至 0 最大現金責任 ${q2(short_put_assignment_cash)} 模擬。"
+                    )
+                    return _result("SHORT_PUT", f"現金結算指數 Short Put（{primary_symbol}）", "Cash-Settled Short Put", "CREDIT", True, unbounded=False)
                 if verified_cash is not None and verified_cash >= short_put_assignment_cash:
                     return _result("S02", "Cash-Secured Put 現金擔保賣 Put", "Cash-Secured Put", "CREDIT", True, unbounded=False)
                 if verified_cash is not None and verified_cash < short_put_assignment_cash:
                     warnings.append(
-                        f"現金不足：接貨需 ${q2(short_put_assignment_cash)}，已核實現金僅 ${q2(verified_cash)}，不可判定為 Cash-Secured Put，暫記作 Short Put。"
+                        f"現金不足：接貨需 ${q2(short_put_assignment_cash)}，已核實現金僅 ${q2(verified_cash)}（缺 ${q2(short_put_assignment_cash - verified_cash)}），不可判定為 Cash-Secured Put，暫記作 Short Put。"
                     )
                 else:
                     warnings.append("擔保未確認：尚未核實足夠現金擔保接貨額，暫記作 Short Put（不可單靠賣 Put 判定為 Cash-Secured Put）。")
                 return _result("SHORT_PUT", "Short Put 賣出認沽（現金擔保未核實）", "Short Put", "CREDIT", True, unbounded=False)
             if right == "CALL" and side == "SELL":
-                if verified_stock_shares is not None and verified_stock_shares > ZERO:
-                    if uncovered_call_shares_by_stock == ZERO:
-                        warnings.append("已有足量可交正股覆蓋（Covered Call），但升穿行使價仍可能被指派交貨。")
+                if not is_cash_index and unpledged_verified_shares is not None and unpledged_verified_shares > ZERO:
+                    if actual_shortfall_shares == ZERO:
+                        warnings.append("已核實可交正股足夠覆蓋（Covered Call），但未輸入正股每股成本時系統不會猜測整體持股盈虧；升穿行使價仍可能被指派交貨。")
                         return _result("L7_COVERED_CALL", "Covered Call 備兌認購（配對現有持股）", "Covered Call", "CREDIT", True, unbounded=False)
-                    covered_ct = int(covered_call_shares // d(leg.get("multiplier", 100)))
+                    covered_ct = int(actual_covered_call_shares // _deliv_per_ct(leg)) if _deliv_per_ct(leg) > ZERO else 0
                     warnings.append(
-                        f"Covered Call 股數不足：現有持股僅覆蓋首 {covered_ct} 張（仍可能交貨），其餘欠缺 {int(uncovered_call_shares_by_stock)} 股屬裸賣 Call！"
+                        f"Covered Call 股數不足：現有可用持股僅覆蓋首 {covered_ct} 張（仍可能交貨），其餘欠缺 {int(actual_shortfall_shares)} 股屬裸賣 Call！"
                     )
                 else:
                     warnings.append("不可單靠 Short Call 判定為 Covered Call，亦不因帳戶有現金就當作 Covered Call；無持股保障屬裸賣 Call，上行損失無上限。")
@@ -846,18 +1114,14 @@ def recognize_strategy(
             q1, q2_r = d(l1.get("ratio", 1)), d(l2.get("ratio", 1))
             e1, e2 = l1.get("expiry") or "", l2.get("expiry") or ""
 
-            # Same expiry & equal ratio
             if e1 == e2 and q1 == q2_r:
-                # Long Straddle: same strike, 1 Long Call + 1 Long Put
                 if k1 == k2 and s1 == "BUY" and s2 == "BUY" and {r1, r2} == {"CALL", "PUT"}:
                     return _result("S11", "Long Straddle 馬鞍式組合", "Long Straddle", "DEBIT", True, unbounded=False)
-                # Short Strangle: Sell Low Put + Sell High Call (k_put < k_call)
                 if s1 == "SELL" and s2 == "SELL" and {r1, r2} == {"CALL", "PUT"}:
                     p_leg = l1 if r1 == "PUT" else l2
                     c_leg = l1 if r1 == "CALL" else l2
                     if d(p_leg["strike"]) < d(c_leg["strike"]):
                         return _result("SHORT_STRANGLE", "Short Strangle 賣出勒式組合", "Short Strangle", "CREDIT", False)
-                # Vertical spreads: same right, opposite sides, different strikes
                 if r1 == r2 and s1 != s2 and k1 != k2:
                     long_leg = l1 if s1 == "BUY" else l2
                     short_leg = l1 if s1 == "SELL" else l2
@@ -870,7 +1134,6 @@ def recognize_strategy(
                         return _result("S04", "Bull Put Spread 牛市看跌價差", "Bull Put Spread", "CREDIT", True, unbounded=False)
                     if r1 == "PUT" and lk > sk:
                         return _result("S08", "Bear Put Spread 熊市看跌價差", "Bear Put Spread", "DEBIT", True, unbounded=False)
-            # Different expiries (Calendar / Diagonal)
             if e1 and e2 and e1 != e2 and r1 == r2 and s1 != s2 and q1 == q2_r:
                 long_leg = l1 if s1 == "BUY" else l2
                 short_leg = l1 if s1 == "SELL" else l2
@@ -1129,13 +1392,33 @@ def evaluate_pre_trade_safety(
     elif intent_check.get("alert") and not intent_check.get("matches_intent") and not intent_check.get("cashflow_conflict"):
         yellow_items.append(intent_check["alert"])
 
-    # 2. Naked Call / Covered Call / Cash-Secured Put checks
-    if d(cov.get("net_naked_call_shares", "0"), ZERO) > ZERO:
-        yellow_items.append(f"裸賣 Call 警告：尚欠 {int(d(cov['net_naked_call_shares'], ZERO))} 股可交正股（無保護長 Call），上行虧損無上限。")
-    elif d(cov.get("uncovered_call_shares_by_stock", "0"), ZERO) > ZERO and recognized.get("strategy_code") == "CUSTOM":
-        yellow_items.append(f"Covered Call 股數不足：尚欠 {int(d(cov['uncovered_call_shares_by_stock'], ZERO))} 股。")
-    if recognized.get("strategy_code") == "SHORT_PUT":
+    # 2. Naked Call / Covered Call / Cash-Secured Put / Contract Spec checks (Single source of truth!)
+    if recognized.get("physical_delivery_conflict"):
+        msg = "禁止現金結算指數配搭實物交收策略：請改用股票／ETF 標的（系統不會靜默修改你的標的）。"
+        if msg not in red_items:
+            red_items.append(msg)
+
+    spec = recognized.get("contract_spec") or {}
+    if opt_legs and spec.get("spec_verified") is False:
+        yellow_items.append(spec.get("note") or "標的結算方式與交付物未確認，請人工核對券商合約規格。")
+
+    sim_shortfall = d(cov.get("sim_shortfall_shares", "0"), ZERO)
+    actual_shortfall = d(cov["actual_shortfall_shares"], ZERO) if cov.get("actual_shortfall_shares") is not None else None
+    if sim_shortfall > ZERO:
+        yellow_items.append(f"裸賣 Call 警告（組合模擬股數不足）：尚欠 {int(sim_shortfall)} 股可交正股（無保護長 Call），上行虧損無上限。")
+    if actual_shortfall is not None and actual_shortfall > ZERO:
+        yellow_items.append(
+            f"實際可交持股不足：需要 {cov.get('short_call_shares_needed')} 股，戶口已核實可用僅 {cov.get('unpledged_verified_shares')} 股，實際欠 {int(actual_shortfall)} 股（禁止綠燈，不可宣稱實際已覆蓋）。"
+        )
+    elif cov.get("sim_only_assumption") and cov.get("actual_coverage_status") == "UNVERIFIED":
+        yellow_items.append("模擬假設提示：目前只填了組合內模擬股數，尚未填寫戶口已核實可交股數，請核實實際可交股數。")
+
+    if recognized.get("strategy_code") == "SHORT_PUT" and recognized.get("settlement_style") != "CASH_EUROPEAN":
         yellow_items.append(f"Cash-Secured Put 現金未確認或不足（接貨需 ${cov.get('short_put_assignment_cash', '0.00')}）。")
+    if cov.get("cash_shortfall") and d(cov["cash_shortfall"], ZERO) > ZERO:
+        yellow_items.append(f"Short Put 現金不足：接貨需 ${cov.get('short_put_assignment_cash')}，尚缺 ${cov.get('cash_shortfall')}，不得顯示現金充足。")
+    if payoff.get("stock_cost_missing_no_guess"):
+        yellow_items.append("僅提供已核實股數但未填正股每股成本：系統不猜測整體持股盈虧，請補填正股腿或僅檢視期權權利金。")
 
     # 3. Common numerical & input traps
     if multiplier != Decimal("100") and multiplier > ZERO and opt_legs:

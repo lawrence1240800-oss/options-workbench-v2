@@ -75,6 +75,7 @@ def _blocked_payoff_response(
     is_multi_expiry: bool = False,
     direction_cashflow_conflict: bool = False,
     expired_contract_blocked: bool = False,
+    physical_delivery_conflict: bool = False,
     is_0dte: bool = False,
     expiry_alerts: Optional[List[str]] = None,
     extra: Optional[Dict[str, Any]] = None,
@@ -86,6 +87,8 @@ def _blocked_payoff_response(
         "calculation_blocked": True,
         "direction_cashflow_conflict": direction_cashflow_conflict,
         "expired_contract_blocked": expired_contract_blocked,
+        "physical_delivery_conflict": physical_delivery_conflict,
+        "stock_cost_missing_no_guess": False,
         "is_0dte": is_0dte,
         "expiry_alerts": expiry_alerts or [],
         "block_reason": block_reason,
@@ -100,6 +103,7 @@ def _blocked_payoff_response(
         "breakevens": [],
         "formula_check": {},
         "scenarios": [],
+        "mc_breakdown": None,
         "curve": [],
         "fee_exceeds_max_profit": False,
         "notes": [block_reason],
@@ -107,6 +111,63 @@ def _blocked_payoff_response(
     if extra:
         res.update(extra)
     return res
+
+
+def _build_mc_breakdown(
+    stk_legs: List[Dict[str, Any]],
+    opt_legs: List[Dict[str, Any]],
+    recognized: Dict[str, Any],
+    price_d: Decimal,
+    sets_d: Decimal,
+    verified_cash: Optional[Decimal],
+    reserve_shares_floor: Optional[Decimal],
+) -> Optional[Dict[str, Any]]:
+    if not stk_legs:
+        return None
+    cov = recognized.get("coverage") or {}
+    sim_shares = d(cov.get("sim_combo_stock_shares", "0"), ZERO)
+    call_needed = d(cov.get("short_call_shares_needed", "0"), ZERO)
+    put_cash = d(cov.get("short_put_assignment_cash", "0"), ZERO)
+    put_shares = d(cov.get("short_put_shares_if_assigned", "0"), ZERO)
+    stk_cost = d(stk_legs[0].get("strike", stk_legs[0].get("cost_basis", 0)), ZERO)
+    opt_mult = d(opt_legs[0].get("multiplier", 100), Decimal("100")) if opt_legs else Decimal("100")
+
+    short_call_cts = sum((d(l.get("ratio", 1), ZERO) * sets_d) for l in opt_legs if l.get("right") == "CALL" and l.get("side") == "SELL")
+    short_put_cts = sum((d(l.get("ratio", 1), ZERO) * sets_d) for l in opt_legs if l.get("right") == "PUT" and l.get("side") == "SELL")
+
+    shares_after_call = max(ZERO, sim_shares - call_needed)
+    shares_after_put_only = sim_shares + put_shares
+    if put_cash == ZERO:
+        cash_shortfall = ZERO
+        cash_sufficient = True
+    elif verified_cash is not None:
+        cash_shortfall = max(ZERO, put_cash - verified_cash)
+        cash_sufficient = verified_cash >= put_cash
+    else:
+        cash_shortfall = None
+        cash_sufficient = False
+
+    return {
+        "total_stock_shares": str(sim_shares),
+        "stock_cost_per_share": str(q2(stk_cost)),
+        "stock_total_cost": str(q2(sim_shares * stk_cost)),
+        "short_call_contracts": str(short_call_cts),
+        "call_covered_shares": str(min(sim_shares, call_needed)),
+        "free_stock_shares": str(shares_after_call),
+        "shares_if_call_assigned": str(shares_after_call),
+        "reserve_shares_floor": str(reserve_shares_floor) if reserve_shares_floor is not None else None,
+        "breaches_reserve_floor": bool(reserve_shares_floor is not None and shares_after_call < reserve_shares_floor),
+        "short_put_contracts": str(short_put_cts),
+        "short_put_shares_if_assigned": str(put_shares),
+        "short_put_assignment_cash": str(q2(put_cash)),
+        "verified_cash": str(q2(verified_cash)) if verified_cash is not None else None,
+        "cash_shortfall": str(q2(cash_shortfall)) if cash_shortfall is not None else None,
+        "cash_sufficient": cash_sufficient,
+        "shares_if_put_assigned_only": str(shares_after_put_only),
+        "option_premium_total": str(q2(abs(price_d) * opt_mult * sets_d)),
+        "textbook_reference_note": "教材參考（非強制條件）：賣 Call 可參考成本加 $3–5、約 10–25 日、不主動 Roll；仍須獨立留意提前指派風險，且不可用未來可能接到的 Put 股份覆蓋今日 Short Call。",
+        "pnl_separation_note": "期權權利金不等於整體組合利潤；期權金、正股持股損益與整體組合損益已分開列示。",
+    }
 
 
 def compute_payoff(
@@ -122,10 +183,14 @@ def compute_payoff(
     allow_expired: bool = True,
     evaluation_date_ny: Optional[str] = None,
     settlement_session: Optional[str] = None,
+    intended_strategy: Optional[str] = None,
+    already_pledged_shares: Optional[Decimal] = None,
+    reserve_shares_floor: Optional[Decimal] = None,
 ) -> Dict[str, Any]:
-    """Single Unified Financial Calculation Core (V2.1).
+    """Single Unified Financial Calculation Core (V2.2).
     Uses independent per-leg intrinsic verification, piecewise breakevens, unbounded tail detection,
-    closed-form cross-check, direction/cashflow contradiction blocking (BUG 01), and NY expiry/0DTE guards.
+    closed-form cross-check, direction/cashflow contradiction blocking, XSP cash-settled physical conflict
+    blocking, stock coverage separation, and NY expiry/0DTE guards.
     """
     nt = (net_type or "").upper()
     sets_d = d(sets)
@@ -138,9 +203,21 @@ def compute_payoff(
         verified_stock_shares=verified_stock_shares,
         sets=max(sets_d, Decimal("1")),
         settlement_session=settlement_session,
+        intended_strategy=intended_strategy,
+        already_pledged_shares=already_pledged_shares,
+        reserve_shares_floor=reserve_shares_floor,
     )
     opt_legs = [l for l in legs if l.get("asset_class", "OPTION") == "OPTION"]
     stk_legs = [l for l in legs if l.get("asset_class") == "STOCK" or l.get("right") == "STOCK"]
+
+    # 0. P0 XSP / Cash-Settled Index Physical-Delivery Conflict HARD STOP (A06)
+    if recognized.get("physical_delivery_conflict"):
+        sym = (recognized.get("contract_spec") or {}).get("symbol") or "XSP"
+        return _blocked_payoff_response(
+            recognized,
+            f"禁止實物交收流程：{sym} 屬歐式現金結算指數期權（無實體股票、無提前指派、不會接收或交付 100 股），不可配搭 Covered Call、正股腿、接股型 Wheel 或麥記全餐。請改用股票／ETF 標的（例如 NVDA），系統不會靜默修改標的。",
+            physical_delivery_conflict=True,
+        )
 
     # 1. Basic numeric sanity guards (sets, multiplier, strikes, ratios, fees, negative price)
     if sets_d <= ZERO:
@@ -262,7 +339,8 @@ def compute_payoff(
                 expiry_alerts=expiry_alerts,
             )
 
-    # 7. Check multi-expiry (Calendar / Diagonal) -> do NOT apply same-expiry formula!
+    # 7. Check multi-expiry (Calendar / Diagonal / Multi-expiry McMeal) -> do NOT apply same-expiry formula!
+    mc_breakdown = _build_mc_breakdown(stk_legs, opt_legs, recognized, price_d, sets_d, verified_cash, reserve_shares_floor)
     expiries = {l.get("expiry") for l in opt_legs if l.get("expiry")}
     if len(expiries) > 1 or recognized.get("is_multi_expiry"):
         mult = d(opt_legs[0].get("multiplier", 100)) if opt_legs else Decimal("100")
@@ -277,9 +355,11 @@ def compute_payoff(
             "calculation_blocked": False,
             "direction_cashflow_conflict": False,
             "expired_contract_blocked": False,
+            "physical_delivery_conflict": False,
+            "stock_cost_missing_no_guess": False,
             "is_0dte": is_0dte,
             "expiry_alerts": expiry_alerts,
-            "block_reason": "跨期組合（Calendar / Diagonal）不可硬套同到期日損益公式，須獨立管理遠月剩餘價值與波幅假設。",
+            "block_reason": "不同到期日組合（跨期 Calendar / Diagonal 或 Call 與 Put 不同到期）不可硬套單一到期損益圖，請分腿檢視。",
             "initial_net_cashflow": str(q2(net_cf)),
             "total_fees": str(q2(fees_d)),
             "far_leg_assumption": {
@@ -295,18 +375,52 @@ def compute_payoff(
             "breakevens_gross": [],
             "breakevens_net": [],
             "breakevens": [],
+            "mc_breakdown": mc_breakdown,
             "curve": [],
             "fee_exceeds_max_profit": False,
         }
 
-    # 8. Check non-standard contracts -> block standard spread inference
+    # 8. Check non-standard / adjusted contracts -> block standard spread inference & require manual deliverable verification
     if any(l.get("is_standard") is False for l in opt_legs):
         return _blocked_payoff_response(
             recognized,
-            "包含非標準／調整合約，已阻止以普通價差公式推算損益及可開張數，請以券商合約規格為準。",
+            "包含非標準／調整合約（可能含現金成分或非 100 股交付），已阻止以普通公式推算覆蓋及損益，請按交易所調整條款人工核實。",
             is_0dte=is_0dte,
             expiry_alerts=expiry_alerts,
         )
+
+    # 8b. Verified shares ONLY (no stock leg with cost basis) on Covered Call -> NEVER guess stock+option P&L!
+    if len(stk_legs) == 0 and code == "L7_COVERED_CALL":
+        opt_mult = d(opt_legs[0].get("multiplier", 100)) if opt_legs else Decimal("100")
+        opt_prem = q2(abs(price_d) * opt_mult * sets_d)
+        return {
+            "recognized": recognized,
+            "is_multi_expiry": False,
+            "same_expiry_formula_blocked": True,
+            "calculation_blocked": False,
+            "direction_cashflow_conflict": False,
+            "expired_contract_blocked": False,
+            "physical_delivery_conflict": False,
+            "stock_cost_missing_no_guess": True,
+            "block_reason": f"僅填寫戶口已核實可交股數，未提供正股每股成本，系統不得猜測整體持股盈虧（本次 Short Call 期權金為 ${opt_prem}，不等於整體組合利潤）。如需計算整體備兌損益，請加入正股腿並填入每股成本。",
+            "is_0dte": is_0dte,
+            "expiry_alerts": expiry_alerts,
+            "has_unbounded_profit": False,
+            "has_unbounded_loss": False,
+            "max_gross_profit": None,
+            "max_gross_loss": None,
+            "max_net_profit": None,
+            "max_net_loss": None,
+            "option_premium_only": str(opt_prem),
+            "breakevens_gross": [],
+            "breakevens_net": [],
+            "formula_check": {},
+            "scenarios": [],
+            "mc_breakdown": None,
+            "curve": [],
+            "fee_exceeds_max_profit": False,
+            "notes": ["未提供正股每股成本，系統不猜測整體持股損益。"],
+        }
 
     strikes = sorted({d(l.get("strike", 0)) for l in legs if l.get("strike") is not None and l.get("strike") != ""})
     if not strikes:
@@ -483,6 +597,8 @@ def compute_payoff(
         "calculation_blocked": False,
         "direction_cashflow_conflict": False,
         "expired_contract_blocked": False,
+        "physical_delivery_conflict": False,
+        "stock_cost_missing_no_guess": False,
         "is_0dte": is_0dte,
         "expiry_alerts": expiry_alerts,
         "has_unbounded_profit": has_unbounded_profit,
@@ -495,6 +611,7 @@ def compute_payoff(
         "breakevens_net": [str(b) for b in sorted(breakevens_net)],
         "formula_check": formula_check,
         "scenarios": scenarios,
+        "mc_breakdown": mc_breakdown,
         "curve": curve,
         "fee_exceeds_max_profit": fee_exceeds_max_profit,
         "notes": notes,
@@ -600,6 +717,22 @@ def compute_take_profit(
 
     # Derive width from legs if not explicitly supplied
     opt_legs = [l for l in legs if l.get("asset_class", "OPTION") == "OPTION"]
+    stk_legs = [l for l in legs if l.get("asset_class") == "STOCK" or l.get("right") == "STOCK"]
+
+    # Explicit target scope label so option premium is NEVER confused with total stock+option profit!
+    if stk_legs:
+        short_c_cnt = sum(1 for l in opt_legs if l.get("right") == "CALL" and l.get("side") == "SELL")
+        short_p_cnt = sum(1 for l in opt_legs if l.get("right") == "PUT" and l.get("side") == "SELL")
+        if short_c_cnt > 0 and short_p_cnt == 0:
+            target_scope_label = "計算對象：只平 Short Call（Buy to Close，僅計期權腿權利金，不含正股持股損益）"
+        elif short_c_cnt > 0 and short_p_cnt > 0:
+            target_scope_label = "計算對象：只平組合期權腿（Short Call＋Short Put Buy to Close，不含正股持股損益）"
+        else:
+            target_scope_label = "計算對象：只平期權腿（不含正股持股損益）"
+    elif nt == "CREDIT":
+        target_scope_label = "計算對象：買回平倉全部期權腿（Buy to Close / Net Debit）"
+    else:
+        target_scope_label = "計算對象：賣出平倉全部期權腿（Sell to Close / Net Credit）"
     if width is None and len(opt_legs) == 2 and opt_legs[0].get("right") == opt_legs[1].get("right") and opt_legs[0].get("side") != opt_legs[1].get("side"):
         width = abs(d(opt_legs[0]["strike"]) - d(opt_legs[1]["strike"]))
     elif width is None and len(opt_legs) == 4:
@@ -725,6 +858,7 @@ def compute_take_profit(
             "blocked": False,
             "net_type": "CREDIT",
             "debit_mode": None,
+            "target_scope_label": target_scope_label,
             "closing_action": "買返平倉（Buy to Close / Net Debit）",
             "closing_legs": closing_legs,
             "tick_size": str(tick_size) if tick_size else None,
@@ -745,6 +879,7 @@ def compute_take_profit(
             "blocked": False,
             "net_type": "DEBIT",
             "debit_mode": "MAX_PROFIT_PCT",
+            "target_scope_label": target_scope_label,
             "closing_action": "賣出平倉（Sell to Close / Net Credit）",
             "closing_legs": closing_legs,
             "tick_size": str(tick_size) if tick_size else None,
@@ -786,6 +921,7 @@ def compute_take_profit(
         "blocked": False,
         "net_type": "DEBIT",
         "debit_mode": dm,
+        "target_scope_label": target_scope_label,
         "closing_action": "賣出平倉（Sell to Close / Net Credit）",
         "closing_legs": closing_legs,
         "tick_size": str(tick_size) if tick_size else None,

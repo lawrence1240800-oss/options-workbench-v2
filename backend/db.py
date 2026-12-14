@@ -12,7 +12,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DB_PATH = PROJECT_ROOT / "data" / "workbench.db"
 WORKSPACES_DIR = PROJECT_ROOT / "data" / "workspaces"
 BACKUP_DIR = PROJECT_ROOT / "backups"
-SCHEMA_VERSION = "2.1.0"
+SCHEMA_VERSION = "2.2.0"
 WORKSPACE_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{8,64}$")
 
 

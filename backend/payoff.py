@@ -104,6 +104,16 @@ def _blocked_payoff_response(
         "formula_check": {},
         "scenarios": [],
         "mc_breakdown": None,
+        "actual_risk_summary": {
+            "has_actual_shortfall": False,
+            "verification_status": "BLOCKED",
+            "shortfall_shares": None,
+            "verified_shares": None,
+            "actual_upside_unbounded": False,
+            "headline": block_reason,
+            "actual_max_loss_label": None,
+        },
+        "simulated_full_stock_assumption": None,
         "curve": [],
         "fee_exceeds_max_profit": False,
         "notes": [block_reason],
@@ -590,6 +600,57 @@ def compute_payoff(
     if fee_exceeds_max_profit:
         notes.append(f"⚠️ 開平總費用（${q2(fees_d)}）高於或等於理論最大毛利（${q2(max_gross_profit)}），扣費後到期淨利為負或零！")
 
+    # P0 V2.2.1: Strictly separate Actual Verified Risk vs Simulated Full-Stock Assumption!
+    cov = recognized.get("coverage") or {}
+    act_status = cov.get("actual_coverage_status", "UNVERIFIED")
+    act_short_raw = cov.get("actual_shortfall_shares")
+    act_short_d = d(act_short_raw, ZERO) if act_short_raw is not None else ZERO
+    sim_short_d = d(cov.get("sim_shortfall_shares", "0"), ZERO)
+    unpledged_raw = cov.get("unpledged_verified_shares")
+    unpledged_d = d(unpledged_raw, ZERO) if unpledged_raw is not None else ZERO
+    sim_stock_d = d(cov.get("sim_combo_stock_shares", "0"), ZERO)
+    call_need_d = d(cov.get("short_call_shares_needed", "0"), ZERO)
+    prot_long_c_d = d(cov.get("protective_long_call_shares", "0"), ZERO)
+    has_unprotected_short_call = call_need_d > prot_long_c_d and recognized.get("settlement_style") != "CASH_EUROPEAN"
+
+    has_actual_shortfall = has_unprotected_short_call and act_status == "INSUFFICIENT" and act_short_d > ZERO
+    actual_risk_summary: Dict[str, Any] = {
+        "has_actual_shortfall": has_actual_shortfall,
+        "verification_status": act_status,
+        "shortfall_shares": str(int(act_short_d)) if has_actual_shortfall else ("0" if act_status == "COVERED" else None),
+        "verified_shares": str(int(unpledged_d)) if unpledged_raw is not None else None,
+        "actual_upside_unbounded": bool(has_actual_shortfall or has_unbounded_loss),
+        "headline": (
+            f"實際欠 {int(act_short_d)} 股。假如只持有已核實嘅 {int(unpledged_d)} 股，股價愈升，未覆蓋部分虧損愈大，理論上無上限"
+            if has_actual_shortfall
+            else (
+                "尚未填寫戶口已核實可交股數（屬未確認，系統不會當成 0 股）"
+                if (has_unprotected_short_call and act_status == "UNVERIFIED" and sim_short_d == ZERO)
+                else None
+            )
+        ),
+        "actual_max_loss_label": (
+            "理論上無上限（實際未覆蓋 Call 上行虧損無上限）"
+            if (has_actual_shortfall or has_unbounded_loss)
+            else (str(q2(max_gross_loss)) if max_gross_loss is not None else None)
+        ),
+        "no_actual_cost_note": "未有已核實正股實際成本時，不可推算實際組合整體盈虧。",
+    }
+
+    simulated_full_stock_assumption: Optional[Dict[str, Any]] = None
+    if len(stk_legs) > 0 and has_unprotected_short_call and sim_short_d == ZERO and act_status in ("INSUFFICIENT", "UNVERIFIED"):
+        simulated_full_stock_assumption = {
+            "is_assumption": True,
+            "assumed_stock_shares": str(int(sim_stock_d)),
+            "label": f"假設持有足額正股嘅模擬結果（假設 {int(sim_stock_d)} 股，不等於實際最大虧損）",
+            "max_gross_profit": str(q2(max_gross_profit)) if max_gross_profit is not None else None,
+            "max_gross_loss": str(q2(max_gross_loss)) if max_gross_loss is not None else None,
+            "max_net_profit": str(q2(max_net_profit)) if max_net_profit is not None else None,
+            "max_net_loss": str(q2(max_net_loss)) if max_net_loss is not None else None,
+            "breakevens_gross": [str(b) for b in sorted(breakevens_gross)],
+            "breakevens_net": [str(b) for b in sorted(breakevens_net)],
+        }
+
     return {
         "recognized": recognized,
         "is_multi_expiry": False,
@@ -603,6 +664,9 @@ def compute_payoff(
         "expiry_alerts": expiry_alerts,
         "has_unbounded_profit": has_unbounded_profit,
         "has_unbounded_loss": has_unbounded_loss,
+        "has_actual_unbounded_loss": bool(has_actual_shortfall or has_unbounded_loss),
+        "actual_risk_summary": actual_risk_summary,
+        "simulated_full_stock_assumption": simulated_full_stock_assumption,
         "max_gross_profit": str(q2(max_gross_profit)) if max_gross_profit is not None else None,
         "max_gross_loss": str(q2(max_gross_loss)) if max_gross_loss is not None else None,
         "max_net_profit": str(q2(max_net_profit)) if max_net_profit is not None else None,
@@ -741,26 +805,67 @@ def compute_take_profit(
         if len(puts) == 2 and len(calls) == 2:
             width = max(puts[1] - puts[0], calls[1] - calls[0])
 
-    # Closing leg instructions (NEVER open reverse spread: STO->BTC, BTO->STC)
+    # P1 V2.2.1: Closing leg instructions with exact total contracts (ratio * sets ONCE), symbol, expiry & direction
+    sets_d = d(sets)
     closing_legs = []
     for leg in opt_legs:
         orig_side = leg.get("side")
         close_action = "BTC" if orig_side == "SELL" else "STC"
+        close_action_zh = "買回平倉" if close_action == "BTC" else "賣出平倉"
         close_action_full = "Buy to Close (買回平倉)" if close_action == "BTC" else "Sell to Close (賣出平倉)"
+        ratio_d = d(leg.get("ratio", 1))
+        total_ct_d = ratio_d * sets_d
+        total_ct = int(total_ct_d) if total_ct_d == total_ct_d.to_integral_value() else float(total_ct_d)
+        sym = str(leg.get("symbol", "")).upper().strip()
+        exp = leg.get("expiry") or "未填到期日"
+        right = str(leg.get("right", "")).upper()
+        strike_str = str(leg.get("strike"))
         closing_legs.append(
             {
-                "right": leg.get("right"),
-                "strike": str(leg.get("strike")),
-                "expiry": leg.get("expiry"),
-                "ratio": str(leg.get("ratio", 1)),
+                "symbol": sym,
+                "right": right,
+                "strike": strike_str,
+                "expiry": exp,
+                "ratio": str(ratio_d),
+                "sets": str(sets_d),
+                "total_contracts": total_ct,
                 "close_action": close_action,
+                "close_action_zh": close_action_zh,
                 "close_action_full": close_action_full,
-                "label": f"{close_action} {leg.get('strike')}{leg.get('right', '')[:1]}",
+                "label": f"{close_action_zh} {close_action} {strike_str}{right[:1]} × {total_ct} 張",
+                "full_line": f"{sym or '—'} {exp} {strike_str} {right}｜{close_action_zh} {close_action} × {total_ct} 張",
             }
         )
 
-    tick_missing = tick_size is None or tick_size <= ZERO
+    retained_stock_shares = int(
+        sum(
+            (d(l.get("ratio", 1)) * d(l.get("multiplier", 1)) * sets_d)
+            for l in stk_legs
+            if l.get("side") == "BUY"
+        )
+    )
     entry_d = abs(d(entry_price))
+    combo_close_summary = {
+        "is_single_combo_order": len(opt_legs) > 1,
+        "combo_order_note": (
+            "同一張組合平倉單（Combo Order），毋須拆腿分別落單成交"
+            if len(opt_legs) > 1
+            else "單腿期權平倉單（直接平現有倉位）"
+        ),
+        "close_cashflow_direction": "淨付平倉（Net Debit）" if nt == "CREDIT" else "淨收平倉（Net Credit）",
+        "sets": str(sets_d),
+        "entry_per_share_quote": str(q2(entry_d)),
+        "entry_per_set_amount": str(q2(entry_d * d(multiplier))),
+        "entry_full_order_amount": str(q2(entry_d * N)),
+        "retained_stock_shares": retained_stock_shares,
+        "retained_stock_note": (
+            f"只平期權腿，保留現有 {retained_stock_shares} 股正股，不產生賣股指示"
+            if retained_stock_shares > 0
+            else None
+        ),
+    }
+
+    tick_missing = tick_size is None or tick_size <= ZERO
     cur_d = d_opt(current_close_price)
 
     def _build_live_summary(max_gross_opt: Optional[Decimal]) -> Dict[str, Any]:
@@ -771,17 +876,29 @@ def compute_take_profit(
         elif pot_loss is None and nt == "DEBIT":
             pot_loss = entry_d * N
 
+        # P0 V2.2.1 Req #3: For stock+option combos ("只平期權"), separate whole-combo simulated max loss from option-only risk!
+        option_only_scope = len(stk_legs) > 0
+        opt_max_pot_loss = None if option_only_scope else (str(q2(pot_loss)) if pot_loss is not None else None)
+        stock_combo_sim_loss = str(q2(pot_loss)) if (option_only_scope and pot_loss is not None) else None
+
         if cur_d is None:
             return {
+                "option_only_scope": option_only_scope,
                 "entry_total_cashflow": str(q2(entry_cf)),
-                "entry_direction": "開倉實收（Net Credit）" if nt == "CREDIT" else "開倉實付（Net Debit）",
+                "entry_direction": "開倉實收期權金（Net Credit）" if nt == "CREDIT" else "開倉實付期權金（Net Debit）",
                 "current_close_price": None,
                 "current_close_cost": None,
                 "current_gross_pnl": None,
                 "current_net_pnl": None,
                 "current_profit_pct": None,
                 "remaining_max_gross_profit": str(q2(max_gross_opt)) if max_gross_opt is not None else None,
-                "max_potential_loss": str(q2(pot_loss)) if pot_loss is not None else None,
+                "max_potential_loss": opt_max_pot_loss,
+                "stock_combo_simulated_max_loss": stock_combo_sim_loss,
+                "stock_combo_loss_note": (
+                    f"整體 {retained_stock_shares} 股持股組合模擬最大毛虧為 ${stock_combo_sim_loss}（另列參考，非單獨平期權風險）"
+                    if stock_combo_sim_loss is not None
+                    else None
+                ),
             }
         if nt == "CREDIT":
             close_cost = cur_d * N
@@ -796,15 +913,22 @@ def compute_take_profit(
         cur_pct = q2((cur_gross / denom) * Decimal("100")) if (denom is not None and denom > ZERO) else None
         rem_max = max(ZERO, max_gross_opt - cur_gross) if max_gross_opt is not None else None
         return {
+            "option_only_scope": option_only_scope,
             "entry_total_cashflow": str(q2(entry_cf)),
-            "entry_direction": "開倉實收（Net Credit）" if nt == "CREDIT" else "開倉實付（Net Debit）",
+            "entry_direction": "開倉實收期權金（Net Credit）" if nt == "CREDIT" else "開倉實付期權金（Net Debit）",
             "current_close_price": str(q2(cur_d)),
             "current_close_cost": str(q2(close_cost)),
             "current_gross_pnl": str(q2(cur_gross)),
             "current_net_pnl": str(q2(cur_net)),
             "current_profit_pct": str(cur_pct) if cur_pct is not None else None,
             "remaining_max_gross_profit": str(q2(rem_max)) if rem_max is not None else None,
-            "max_potential_loss": str(q2(pot_loss)) if pot_loss is not None else None,
+            "max_potential_loss": opt_max_pot_loss,
+            "stock_combo_simulated_max_loss": stock_combo_sim_loss,
+            "stock_combo_loss_note": (
+                f"整體 {retained_stock_shares} 股持股組合模擬最大毛虧為 ${stock_combo_sim_loss}（另列參考，非單獨平期權風險）"
+                if stock_combo_sim_loss is not None
+                else None
+            ),
         }
 
     if nt == "CREDIT":
@@ -861,6 +985,7 @@ def compute_take_profit(
             "target_scope_label": target_scope_label,
             "closing_action": "買返平倉（Buy to Close / Net Debit）",
             "closing_legs": closing_legs,
+            "combo_close_summary": combo_close_summary,
             "tick_size": str(tick_size) if tick_size else None,
             "unbounded_or_no_width": False,
             "targets": rows,
@@ -882,6 +1007,7 @@ def compute_take_profit(
             "target_scope_label": target_scope_label,
             "closing_action": "賣出平倉（Sell to Close / Net Credit）",
             "closing_legs": closing_legs,
+            "combo_close_summary": combo_close_summary,
             "tick_size": str(tick_size) if tick_size else None,
             "unbounded_or_no_width": True,
             "message": "此結構沒有固定最大毛利（或未提供價差闊度），無法以「到期最大盈利比例」推算止盈價；可切換至「模式 A：按開倉成本回報率」或輸入自訂目標金額。",

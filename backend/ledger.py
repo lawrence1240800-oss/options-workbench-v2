@@ -801,6 +801,31 @@ def preview_close_trade(
     open_reserve_after = calculate_trade_reserve(trade, legs, rem_after, lots)["reserve_amount"] if rem_after > ZERO else ZERO
     reserve_released = q2(open_reserve_before - open_reserve_after)
 
+    # P1 V2.2.1: Exact per-leg closing quantities capped at actual_match_target (never double-multiplied!)
+    opt_legs_rec = [l for l in legs if l.get("asset_class") == "OPTION"]
+    closing_legs = []
+    for l in opt_legs_rec:
+        ca = "BTC" if l.get("side") == "SELL" else "STC"
+        ca_zh = "買回平倉" if ca == "BTC" else "賣出平倉"
+        r_d = d(l.get("ratio", 1))
+        tc_d = r_d * actual_match_target
+        tc = int(tc_d) if tc_d == tc_d.to_integral_value() else float(tc_d)
+        right = str(l.get("right", "")).upper()
+        strike_str = str(l.get("strike"))
+        closing_legs.append(
+            {
+                "symbol": str(l.get("symbol") or trade["symbol"]).upper(),
+                "expiry": l.get("expiry") or "未填到期日",
+                "strike": strike_str,
+                "right": right,
+                "close_action": ca,
+                "close_action_zh": ca_zh,
+                "total_contracts": tc,
+                "label": f"{ca_zh} {ca} {strike_str}{right[:1]} × {tc} 張",
+                "full_line": f"{str(l.get('symbol') or trade['symbol']).upper()} {l.get('expiry') or '未填到期日'} {strike_str} {right}｜{ca_zh} {ca} × {tc} 張",
+            }
+        )
+
     return {
         "is_preview": True,
         "label": "平倉預覽（測算，尚未寫入真實帳本）",
@@ -810,6 +835,9 @@ def preview_close_trade(
         "close_net_type": nt,
         "requested_close_qty": str(qty_to_close),
         "matched_qty": str(actual_match_target),
+        "remaining_sets_before": str(total_open_remaining),
+        "closing_legs": closing_legs,
+        "combo_order_note": "同一張組合平倉單（按實際選擇平倉組數計，不超出現有餘量）" if len(opt_legs_rec) > 1 else "單腿平倉單（不超出現有餘量）",
         "over_close_warning": f"超額平倉警告：輸入平倉量 {qty_to_close} 大於現有餘量 {total_open_remaining}！系統僅配對現有倉位，不會自動新開反方向倉。" if over_close else None,
         "remaining_sets_after": str(rem_after),
         "close_cashflow": str(q2(total_close_cf)),

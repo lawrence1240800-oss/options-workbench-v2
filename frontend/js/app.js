@@ -180,7 +180,7 @@ async function refreshHealth() {
   const h = await api('/api/health');
   state.health = h;
   document.getElementById('clockBar').textContent =
-    `紐約時間：${h.times.ny} ｜ Las Vegas：${h.times.las_vegas} ｜ V${h.version || '2.2.0'}（多用戶空間隔離｜無自動下單）`;
+    `紐約時間：${h.times.ny} ｜ Las Vegas：${h.times.las_vegas} ｜ V${h.version || '2.2.1'}（多用戶空間隔離｜無自動下單）`;
 }
 
 async function loadSecurityStatus() {
@@ -562,6 +562,25 @@ function openCloseModal(tradeId) {
     const box = document.getElementById('closePreviewBox');
     try {
       const p = await api(`/api/trades/${tradeId}/close-preview`, { method: 'POST', body: readForm() });
+      const closeLegsHtml = (p.closing_legs || []).length ? `
+        <div style="margin-top:8px;">
+          <div style="font-size:12.5px;font-weight:700;margin-bottom:4px;">📋 本次平倉逐腿指示（按實際配對 ${esc(p.matched_qty)} 組計一次，不超過尚餘 ${esc(p.remaining_sets_before)} 組）</div>
+          <div class="closing-legs-list">
+            ${(p.closing_legs || []).map((l) => `
+              <div class="closing-leg-row">
+                <div class="closing-leg-main">
+                  <strong>${esc(l.symbol)}</strong>
+                  <span class="mono">${esc(l.expiry || '—')}</span>
+                  <span class="tag tag-info">${esc(l.close_action_zh)} ${esc(l.close_action)}</span>
+                  <span class="mono">${esc(l.strike)}${l.right === 'CALL' ? 'C' : (l.right === 'PUT' ? 'P' : '')}</span>
+                </div>
+                <span class="closing-leg-qty mono">× ${esc(l.total_contracts)} 張</span>
+              </div>
+            `).join('')}
+          </div>
+          ${p.combo_order_note ? `<div class="muted-note">${esc(p.combo_order_note)}</div>` : ''}
+        </div>
+      ` : '';
       box.innerHTML = `
         <div class="sim-banner">${esc(p.label)}</div>
         ${p.over_close_warning ? `<div class="alert-item danger">${esc(p.over_close_warning)}</div>` : ''}
@@ -570,6 +589,7 @@ function openCloseModal(tradeId) {
           <div class="kv-row"><span>今次釋放預留額度</span><strong class="mono val-pos">${fmtUsd(p.reserve_released)}</strong></div>
           <div class="kv-row"><span>平倉後尚餘組數 / 剩餘預留</span><span class="mono">${esc(p.remaining_sets_after)} 組 ／ ${fmtUsd(p.reserve_after)}</span></div>
           <div class="kv-row"><span>全段累計已實現淨盈虧</span><strong class="mono ${pnlClass(p.chain_cumulative_realized_pnl)}">${fmtUsd(p.chain_cumulative_realized_pnl, true)}</strong></div>
+          ${closeLegsHtml}
         </div>
       `;
       document.getElementById('btnConfirmClose').disabled = Boolean(p.over_close_warning);

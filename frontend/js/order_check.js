@@ -333,6 +333,8 @@ function clearPayoffCanvas(msg = '資料已修改，正在重新計算…') {
   }
   const readout = document.getElementById('chartHoverReadout');
   if (readout) readout.textContent = msg;
+  const chartTitle = document.getElementById('payoffChartTitle');
+  if (chartTitle) chartTitle.textContent = '互動到期損益圖（拖動或點擊檢視任意股價 S 之盈虧）';
 }
 
 function markDirtyAndSchedule(immediate = false) {
@@ -585,8 +587,25 @@ export async function runOrderCheck(seq = ocReqSeq) {
       ? '歐式現金結算（無實體股票／無提前指派）'
       : (rec.settlement_style === 'UNKNOWN' ? '未確認（請人工核對券商規格）' : '美式實物交收（留意提前指派與除息）');
 
+    const cov = rec.coverage || {};
+    const ars = pf.actual_risk_summary || {};
+    const simAssump = pf.simulated_full_stock_assumption || null;
+    const isUnverifiedSimOnly = Boolean(
+      !ars.has_actual_shortfall && ars.verification_status === 'UNVERIFIED' && simAssump
+    );
+    const chartTitleEl = document.getElementById('payoffChartTitle');
+    if (chartTitleEl) {
+      if (ars.has_actual_shortfall) {
+        chartTitleEl.textContent = `互動到期損益圖 — ⚠️ 僅代表假設持有足額正股之模擬曲線（實際欠 ${ars.shortfall_shares} 股，未覆蓋上行虧損理論無上限）`;
+      } else if (isUnverifiedSimOnly) {
+        chartTitleEl.textContent = '互動到期損益圖 — ⚠️ 僅代表假設持有足額正股之模擬曲線（實際持股未確認）';
+      } else {
+        chartTitleEl.textContent = '互動到期損益圖（拖動或點擊檢視任意股價 S 之盈虧）';
+      }
+    }
+
     html += `
-      <div class="pos-card" data-blocked="false" style="margin-bottom:10px;">
+      <div class="pos-card" id="ocRiskSummaryCard" data-blocked="false" style="margin-bottom:10px;">
         <div class="pos-top">
           <div>
             <span class="tag tag-info">${esc(rec.strategy_code)}</span>
@@ -594,20 +613,50 @@ export async function runOrderCheck(seq = ocReqSeq) {
           </div>
           ${dirBadge}
         </div>
+        ${ars.has_actual_shortfall ? `
+          <div class="actual-risk-box" id="actualShortfallRiskBox">
+            <div class="actual-risk-headline">🚨 ${esc(ars.headline)}</div>
+            <div class="kv-row" style="border-bottom-color:rgba(244,63,94,0.3);"><span>實際最大虧損（依已核實持股）</span><strong class="mono val-neg">⚠️ 理論上無上限（未覆蓋空頭 Call）</strong></div>
+            <div class="muted-note" style="color:#fecdd3;margin-top:4px;">${esc(ars.no_actual_cost_note || '')}</div>
+          </div>
+        ` : (isUnverifiedSimOnly ? `
+          <div class="actual-risk-box unverified-box" id="actualUnverifiedRiskBox">
+            <div class="actual-risk-headline">⚠️ ${esc(ars.headline)}</div>
+            <div class="muted-note" style="color:#fde68a;margin-top:4px;">${esc(ars.no_actual_cost_note || '')}</div>
+          </div>
+        ` : '')}
         <div class="kv-row" style="margin-top:8px;"><span>每股報價 / 每組金額 / 成張單總額</span><span class="mono">$${esc(qc.per_share_quote)} ／ $${esc(qc.per_set_amount)} ／ <strong>$${esc(qc.total_order_amount)}</strong></span></div>
         ${pf.stock_cost_missing_no_guess ? `
           <div class="alert-item warn" style="margin:8px 0;">⚠️ ${esc(pf.block_reason)}</div>
+        ` : ((ars.has_actual_shortfall || isUnverifiedSimOnly) && simAssump ? `
+          <div class="kv-row"><span>實際最大虧損（未覆蓋／未核實口徑）</span><strong class="mono val-neg">${ars.has_actual_shortfall ? '⚠️ 理論上無上限（見上方第 1 行警告）' : '未確認（請先填寫戶口已核實可交總股數）'}</strong></div>
+          <div class="muted-note" style="margin-top:4px;">若需參考「假設持有足額正股」嘅到期模擬盈虧，請見下方獨立模擬區塊（絕不等於目前實際最大虧損）。</div>
         ` : `
           <div class="kv-row"><span>到期最大毛利 / 扣費後淨利</span><span class="mono val-pos">${pf.has_unbounded_profit ? '理論無上限' : `${fmtUsd(pf.max_gross_profit)} ／ ${fmtUsd(pf.max_net_profit)}`}</span></div>
           <div class="kv-row"><span>理論最大毛虧 / 連費最壞虧損</span><span class="mono val-neg">${pf.has_unbounded_loss ? '⚠️ 無上限（須核對券商保證金）' : `${fmtUsd(pf.max_gross_loss)} ／ ${fmtUsd(pf.max_net_loss)}`}</span></div>
           <div class="kv-row"><span>打和點 Breakeven（毛 / 扣費淨）</span><span class="mono">${(pf.breakevens_gross || []).length ? `${pf.breakevens_gross.join(' / ')}${(pf.breakevens_net || []).length ? ` （淨：${pf.breakevens_net.join(' / ')}）` : ''}` : '見跨期／無固定點'}</span></div>
-        `}
+        `)}
         <div class="kv-row"><span>交割口徑 / 結算時段</span><span>${esc(settleLabel)} ｜ <strong>${esc(rec.settlement_session === 'AM' ? 'AM 開市結算' : (rec.settlement_session === 'PM' ? 'PM 收市結算' : '未知（請人工核對）'))}</strong></span></div>
       </div>
     `;
 
+    // V2.2.1 Separated Simulated Full-Stock Assumption Box (NEVER mixed into actual max loss!)
+    if ((ars.has_actual_shortfall || isUnverifiedSimOnly) && simAssump) {
+      html += `
+        <div class="sim-assumption-box" id="simFullStockCard">
+          <div class="pos-top" style="margin-bottom:6px;">
+            <strong>🧪 ${esc(simAssump.label)}</strong>
+            <span class="tag tag-warn">模擬假設 ≠ 實際最大虧損</span>
+          </div>
+          <div class="muted-note" style="margin-bottom:6px;">以下數字僅代表假設你實際持有足額 ${esc(simAssump.assumed_stock_shares)} 股正股時嘅到期模擬盈虧，絕不代表目前實際未覆蓋風險。</div>
+          <div class="kv-row"><span>模擬到期最大毛利 / 扣費後淨利（假設足額正股）</span><span class="mono val-pos">${simAssump.max_gross_profit !== null ? `${fmtUsd(simAssump.max_gross_profit)} ／ ${fmtUsd(simAssump.max_net_profit)}` : '理論無上限'}</span></div>
+          <div class="kv-row"><span>模擬最大毛虧 / 連費最壞虧損（假設足額正股）</span><span class="mono val-neg">${simAssump.max_gross_loss !== null ? `${fmtUsd(simAssump.max_gross_loss)} ／ ${fmtUsd(simAssump.max_net_loss)}` : '⚠️ 理論無上限'}</span></div>
+          <div class="kv-row"><span>模擬打和點 Breakeven（毛 / 扣費淨）</span><span class="mono">${(simAssump.breakevens_gross || []).length ? `${simAssump.breakevens_gross.join(' / ')}${(simAssump.breakevens_net || []).length ? ` （淨：${simAssump.breakevens_net.join(' / ')}）` : ''}` : '—'}</span></div>
+        </div>
+      `;
+    }
+
     // V2.2 Dedicated Separated Stock Coverage Card (Simulation vs Actual Account — NEVER added together!)
-    const cov = rec.coverage || {};
     const needShares = Number(cov.short_call_shares_needed || 0);
     const hasStk = Number(cov.sim_combo_stock_shares || 0) > 0;
     if ((needShares > 0 || hasStk) && rec.settlement_style !== 'CASH_EUROPEAN') {
@@ -622,24 +671,25 @@ export async function runOrderCheck(seq = ocReqSeq) {
           </div>
           <div class="kv-row" style="margin-top:6px;"><span>賣出 Call 所需總股數（共 ${esc(cov.sets || '1')} 組，保護長 Call ${esc(cov.protective_long_call_shares || '0')} 股）</span><strong class="mono">${esc(cov.short_call_shares_needed)} 股</strong></div>
           <div class="kv-row"><span>① 組合模擬正股數（每組 ${esc(cov.sim_stock_per_set || '0')} × ${esc(cov.sets || '1')} 組）</span><span class="mono">${esc(cov.sim_combo_stock_shares || '0')} 股 ｜ ${simShort > 0 ? `<strong class="val-neg">模擬欠 ${simShort} 股</strong>` : '模擬足夠'}</span></div>
-          <div class="kv-row"><span>② 戶口已核實可交總股數（不跟組數翻倍；已抵押 ${esc(cov.already_pledged_shares || '0')} 股）</span><span class="mono">${cov.verified_account_shares !== null ? `${esc(cov.verified_account_shares)} 股（可用 ${esc(cov.unpledged_verified_shares)} 股）` : '未填寫（未確認）'} ｜ ${actStatus === 'COVERED' ? '<strong class="val-pos">實際足夠</strong>' : (actStatus === 'INSUFFICIENT' ? `<strong class="val-neg">實際欠 ${actShort} 股</strong>` : '<strong class="tag tag-warn">未確認</strong>')}</span></div>
+          <div class="kv-row"><span>② 戶口已核實可交總股數（不跟組數翻倍；已抵押 ${esc(cov.already_pledged_shares || '0')} 股）</span><span class="mono">${cov.verified_account_shares !== null ? `${esc(cov.verified_account_shares)} 股（可用 ${esc(cov.unpledged_verified_shares)} 股）` : '未填寫（未確認，不等於 0 股）'} ｜ ${actStatus === 'COVERED' ? '<strong class="val-pos">實際足夠</strong>' : (actStatus === 'INSUFFICIENT' ? `<strong class="val-neg">實際欠 ${actShort} 股</strong>` : '<strong class="tag tag-warn">未確認</strong>')}</span></div>
         </div>
       `;
     }
 
-    // V2.2 Authentic 麥記全餐 / Stock+Option Breakdown Card (A10, A11)
+    // V2.2 / V2.2.1 Authentic 麥記全餐 / Stock+Option Breakdown Card (A10, A11 — consistently tagged when simulated assumption!)
     if (pf.mc_breakdown) {
       const mc = pf.mc_breakdown;
       const putShortfallNum = mc.cash_shortfall !== null ? Number(mc.cash_shortfall) : null;
+      const mcIsSimOnly = Boolean(ars.has_actual_shortfall || isUnverifiedSimOnly || cov.sim_only_assumption);
       html += `
         <div class="pos-card" id="mcBreakdownCard" style="margin-bottom:10px;">
           <div class="pos-top">
-            <strong>🍔 麥記全餐／持股組合分拆明細（期權金 ≠ 整體利潤）</strong>
-            <span class="tag tag-info">期權金 ${fmtUsd(mc.option_premium_total)}</span>
+            <strong>🍔 麥記全餐／持股組合分拆明細${mcIsSimOnly ? '（⚠️ 假設模擬口徑，非實際已覆蓋）' : '（期權金 ≠ 整體利潤）'}</strong>
+            <span class="tag ${mcIsSimOnly ? 'tag-warn' : 'tag-info'}">${mcIsSimOnly ? '僅模擬正股假設' : `期權金 ${fmtUsd(mc.option_premium_total)}`}</span>
           </div>
-          <div class="kv-row" style="margin-top:6px;"><span>現有正股持股與成本</span><span class="mono">${esc(mc.total_stock_shares)} 股 @ $${esc(mc.stock_cost_per_share)}（總成本 ${fmtUsd(mc.stock_total_cost)}）</span></div>
-          <div class="kv-row"><span>覆蓋 Short Call / 其餘未鎖定股數</span><span class="mono">${esc(mc.call_covered_shares)} 股覆蓋 ${esc(mc.short_call_contracts)} 張 Call ／ 其餘 ${esc(mc.free_stock_shares)} 股</span></div>
-          <div class="kv-row"><span>若 Call 被指派後剩餘股數</span><strong class="mono ${mc.breaches_reserve_floor ? 'val-neg' : ''}">${esc(mc.shares_if_call_assigned)} 股${mc.reserve_shares_floor ? `（保留底線 ${esc(mc.reserve_shares_floor)} 股${mc.breaches_reserve_floor ? ' — ⚠️ 低於底線' : ' ✓'}）` : ''}</strong></div>
+          <div class="kv-row" style="margin-top:6px;"><span>${mcIsSimOnly ? '假設模擬正股持股與成本' : '現有正股持股與成本'}</span><span class="mono">${esc(mc.total_stock_shares)} 股 @ $${esc(mc.stock_cost_per_share)}（總成本 ${fmtUsd(mc.stock_total_cost)}）</span></div>
+          <div class="kv-row"><span>${mcIsSimOnly ? '假設模擬覆蓋 Short Call / 其餘股數' : '覆蓋 Short Call / 其餘未鎖定股數'}</span><span class="mono">${esc(mc.call_covered_shares)} 股覆蓋 ${esc(mc.short_call_contracts)} 張 Call ／ 其餘 ${esc(mc.free_stock_shares)} 股</span></div>
+          <div class="kv-row"><span>${mcIsSimOnly ? '假設情境下 Call 被指派後剩餘股數' : '若 Call 被指派後剩餘股數'}</span><strong class="mono ${mc.breaches_reserve_floor ? 'val-neg' : ''}">${esc(mc.shares_if_call_assigned)} 股${mc.reserve_shares_floor ? `（保留底線 ${esc(mc.reserve_shares_floor)} 股${mc.breaches_reserve_floor ? ' — ⚠️ 低於底線' : ' ✓'}）` : ''}</strong></div>
           <div class="kv-row"><span>可選 Short Put（${esc(mc.short_put_contracts)} 張）接貨所需現金</span><span class="mono">${fmtUsd(mc.short_put_assignment_cash)}${Number(mc.short_put_contracts) === 0 ? '（無 Put 接貨責任）' : ''}</span></div>
           ${Number(mc.short_put_contracts) > 0 ? `
             <div class="kv-row"><span>已核實可用現金 / 現金缺口</span><strong class="mono ${mc.cash_sufficient ? 'val-pos' : 'val-neg'}">${mc.verified_cash !== null ? fmtUsd(mc.verified_cash) : '未填寫'} ／ ${mc.cash_sufficient ? '現金充足 ✓' : (putShortfallNum !== null ? `⚠️ 現金不足，缺 ${fmtUsd(mc.cash_shortfall)}` : '⚠️ 現金未確認')}</strong></div>
@@ -656,10 +706,24 @@ export async function runOrderCheck(seq = ocReqSeq) {
       html += `<div class="alerts-list" style="margin-bottom:10px;">${allNotes.map((w) => `<div class="alert-item ${w.includes('裸賣') || w.includes('警告') || w.includes('0DTE') ? 'danger' : 'warn'}">${esc(w)}</div>`).join('')}</div>`;
     }
 
-    // Take-Profit Calculator Output
+    // Take-Profit Calculator Output (V2.2.1 P0 option-only separation + P1 per-leg closing instructions)
     if (tp && !tp.blocked) {
       const ls = tp.live_summary || {};
-      html += `<div class="pos-card" style="margin-bottom:10px;">
+      const cs = tp.combo_close_summary || {};
+      const refTarget = (tp.targets || []).find((t) => String(t.target_pct) === '50.00' || String(t.target_pct) === '50') || (tp.targets || [])[0] || null;
+      const closingLegsRows = (tp.closing_legs || []).map((l) => `
+        <div class="closing-leg-row">
+          <div class="closing-leg-main">
+            <strong>${esc(l.symbol)}</strong>
+            <span class="mono">${esc(l.expiry || '—')}</span>
+            <span class="tag tag-info">${esc(l.close_action_zh || '')} ${esc(l.close_action)}</span>
+            <span class="mono">${esc(l.strike)}${l.right === 'CALL' ? 'C' : (l.right === 'PUT' ? 'P' : '')}</span>
+          </div>
+          <span class="closing-leg-qty mono">× ${esc(l.total_contracts)} 張</span>
+        </div>
+      `).join('');
+
+      html += `<div class="pos-card" id="ocTakeProfitCard" style="margin-bottom:10px;">
         <div class="pos-top">
           <strong>🎯 止賺平倉限價表（${esc(tp.closing_action)}）</strong>
           <span class="tag tag-neutral">價位 Tick: ${esc(tp.tick_size || '未知')}</span>
@@ -671,11 +735,26 @@ export async function runOrderCheck(seq = ocReqSeq) {
           ${ls.current_gross_pnl !== null && ls.current_gross_pnl !== undefined ? `
             <div class="kv-row"><span>目前盈利（未扣費 / 扣費後）</span><strong class="mono ${pnlClass(ls.current_net_pnl)}">${fmtUsd(ls.current_gross_pnl, true)} ／ ${fmtUsd(ls.current_net_pnl, true)}（${esc(ls.current_profit_pct || '—')}%）</strong></div>
           ` : ''}
-          <div class="kv-row"><span>尚餘最大毛利 / 最大潛在虧損</span><span class="mono">${ls.remaining_max_gross_profit !== null && ls.remaining_max_gross_profit !== undefined ? fmtUsd(ls.remaining_max_gross_profit) : '無固定上限'} ／ ${ls.max_potential_loss !== null && ls.max_potential_loss !== undefined ? fmtUsd(ls.max_potential_loss) : '須核對券商'}</span></div>
+          ${ls.option_only_scope ? `
+            <div class="kv-row"><span>尚餘期權最大毛利（只計期權腿）</span><span class="mono">${ls.remaining_max_gross_profit !== null && ls.remaining_max_gross_profit !== undefined ? fmtUsd(ls.remaining_max_gross_profit) : '無固定上限'}</span></div>
+            <div class="kv-row"><span>只平期權風險口徑</span><span class="mono">只計買回／平倉期權腿成本（不混入正股組合模擬虧損）</span></div>
+            ${ls.stock_combo_loss_note ? `<div class="muted-note" style="margin-top:4px;">ℹ️ ${esc(ls.stock_combo_loss_note)}</div>` : ''}
+          ` : `
+            <div class="kv-row"><span>尚餘最大毛利 / 最大潛在虧損</span><span class="mono">${ls.remaining_max_gross_profit !== null && ls.remaining_max_gross_profit !== undefined ? fmtUsd(ls.remaining_max_gross_profit) : '無固定上限'} ／ ${ars.has_actual_shortfall ? '⚠️ 理論無上限（未覆蓋空頭 Call）' : (ls.max_potential_loss !== null && ls.max_potential_loss !== undefined ? fmtUsd(ls.max_potential_loss) : '須核對券商')}</span></div>
+          `}
         </div>
-        <div class="muted-note" style="margin:6px 0;">
-          平倉逐腿方向（先對現倉，絕不開反方向新倉）：<br/>
-          ${(tp.closing_legs || []).map((l) => `<span class="tag tag-info" style="margin-top:4px;">${esc(l.label)} — ${esc(l.close_action_full)}</span>`).join(' ')}
+        <div style="margin:8px 0;">
+          <div style="font-size:12.5px;font-weight:700;margin-bottom:4px;">📋 平倉逐腿指示（每腿獨立一行｜已按 ${esc(cs.sets || payload.sets)} 組計算總張數，絕不開反方向新倉）</div>
+          <div class="closing-legs-list" id="ocClosingLegsList">${closingLegsRows}</div>
+          <div class="combo-close-summary" id="ocComboCloseSummary">
+            <div><strong>組合平倉收付方向：</strong>${esc(cs.close_cashflow_direction || tp.closing_action)}</div>
+            <div><strong>開倉組合報價（每組 / 全單 ${esc(cs.sets || payload.sets)} 組）：</strong><span class="mono">每股 $${esc(cs.entry_per_share_quote || payload.price)}｜每組 ${fmtUsd(cs.entry_per_set_amount)}｜全單 ${fmtUsd(cs.entry_full_order_amount)}</span></div>
+            ${refTarget && refTarget.limit_price_per_share !== null ? `
+              <div><strong>組合參考平倉價（${esc(refTarget.target_pct)}% 止賺）：</strong><span class="mono">每股 $${esc(refTarget.limit_price_per_share)}｜全單平倉總收付 ${fmtUsd(refTarget.total_close_cashflow, true)}</span></div>
+            ` : ''}
+            ${cs.retained_stock_note ? `<div class="val-pos"><strong>📌 保留正股：</strong>${esc((ars.has_actual_shortfall || isUnverifiedSimOnly) ? '只平期權腿，不產生賣股指示（上方正股數僅屬模擬假設，實際持股請以已核實股數為準）' : cs.retained_stock_note)}</div>` : ''}
+            <div class="muted-note">🛡️ ${esc(cs.combo_order_note || '請以同一張組合平倉單落單，切勿拆腿分開處理。')}</div>
+          </div>
         </div>
       `;
 

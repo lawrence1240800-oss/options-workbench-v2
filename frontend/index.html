@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <title>Lawrence 期權策略工作台 V2.2</title>
+  <title>Lawrence 期權策略工作台 V2.2.1</title>
   <link rel="manifest" href="/static/manifest.webmanifest" />
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
@@ -11,7 +11,7 @@
   <div class="app-shell">
     <!-- Top Safety & Mode Ribbon -->
     <div class="safety-ribbon">
-      <span>🛡️ <strong>Options Workbench V2.2</strong>｜僅供個人記錄、研究與模擬，絕不自動落真倉、不連券商下單｜多用戶獨立空間隔離</span>
+      <span>🛡️ <strong>Options Workbench V2.2.1</strong>｜僅供個人記錄、研究與模擬，絕不自動落真倉、不連券商下單｜多用戶獨立空間隔離</span>
       <div class="ribbon-toggles">
         <button id="btnToggleSimple" class="pill-btn active" type="button">簡易模式：開</button>
         <button id="btnToggleTeach" class="pill-btn active" type="button">教學提示：開</button>
@@ -22,7 +22,7 @@
     <header class="top-header">
       <div class="brand-row">
         <div>
-          <h1 class="brand-title">Lawrence 期權策略工作台 <span class="badge-v2">V2.2</span></h1>
+          <h1 class="brand-title">Lawrence 期權策略工作台 <span class="badge-v2">V2.2.1</span></h1>
           <div id="clockBar" class="clock-bar">載入時區時間（紐約 ET / Las Vegas PT）…</div>
         </div>
         <div class="header-actions">
@@ -474,7 +474,7 @@
           <div id="ocResultArea" class="oc-results"></div>
           <div id="payoffChartWrap" class="chart-wrap">
             <div class="subhead-row">
-              <h4>互動到期損益圖（拖動或點擊檢視任意股價 S 之盈虧）</h4>
+              <h4 id="payoffChartTitle">互動到期損益圖（拖動或點擊檢視任意股價 S 之盈虧）</h4>
               <span id="chartHoverReadout" class="mono highlight-chip">拖動或點擊圖表檢視</span>
             </div>
             <canvas id="payoffCanvas" width="640" height="280" class="payoff-canvas"></canvas>

@@ -1,19 +1,162 @@
-import { api, esc, fmtUsd, pnlClass, showToast } from './api.js';
+import { api, esc, fmtUsd, openModal, pnlClass, showToast } from './api.js';
 import { renderPayoffChart } from './charts.js';
 
+let defaultExpiryNy = '2027-01-15';
+let defaultFarExpiryNy = '2028-01-21';
+let isNyMarketOpen = false;
+
 let ocLegs = [
-  { asset_class: 'OPTION', right: 'PUT', side: 'SELL', strike: '100', expiry: '2026-11-20', ratio: '1', multiplier: '100' },
-  { asset_class: 'OPTION', right: 'PUT', side: 'BUY', strike: '95', expiry: '2026-11-20', ratio: '1', multiplier: '100' },
+  { asset_class: 'OPTION', right: 'PUT', side: 'SELL', strike: '100', expiry: defaultExpiryNy, ratio: '1', multiplier: '100' },
+  { asset_class: 'OPTION', right: 'PUT', side: 'BUY', strike: '95', expiry: defaultExpiryNy, ratio: '1', multiplier: '100' },
 ];
 let cachedStrategies = [];
 let onSendToTradeCallback = null;
+let ocReqSeq = 0;
+let ocDebounceTimer = null;
 
-export function initOrderCheck(strategies, onSendToTrade) {
+const FIELD_HELP = {
+  intent: {
+    title: '交易意圖（Pre-Trade Safety Check）',
+    what: '你今次開倉／落單真正想達到嘅目的（例如收權利金、博升跌、願意接貨、保護正股定只想平倉）。',
+    where: '這是你落單前自己喺心入面確認嘅方向，券商 App 唔會幫你檢查有冇做反。',
+    unit: '揀選文字選項（唔使填數字）。',
+    example: '想做牛市看跌價差收租 → 揀「Bull Put Spread（收權利金，不跌穿）」。',
+    mistakes: '意圖係做 Bull Put Spread 收錢，但手快喺 IBKR/Futu 撳錯買高賣低變成 Bear Put Spread。',
+  },
+  mode: {
+    title: '新倉模式 vs 歷史交易／覆盤模式',
+    what: '按紐約交易日期（America/New_York）檢查合約係咪已經過期。',
+    where: '對照 IBKR / Futu 期權鏈上方嘅到期日（Expiry Date）。',
+    unit: '選擇模式；新倉模式會自動阻止已過期合約。',
+    example: '準備落單 → 選「新倉模式」；覆盤舊交易 → 選「歷史交易／覆盤模式」。',
+    mistakes: '用舊範本或過期日期計數，誤以為仲有時間值或忘記 0DTE 風險。',
+  },
+  symbol: {
+    title: '標的代號 Symbol',
+    what: '期權對應嘅美股、ETF 或指數代號。',
+    where: 'IBKR 報價頁頂部代碼；Futu 富途牛牛期權鏈頂部英文代碼。',
+    unit: '英文字母代號（如 XSP、SPY、NVDA、TQQQ）。',
+    example: '迷你標普指數期權填 XSP；標普 ETF 填 SPY。',
+    mistakes: '混淆 SPX（每點 $100、大多月結 AM 結算）同 XSP（細 10 倍、PM 結算），或者混淆歐式現金結算同美式實物交收。',
+  },
+  net_type: {
+    title: '開倉收付方向（Net Credit / Net Debit）',
+    what: '成個組合開倉時，你係淨收權利金（Credit）定淨付權利金（Debit）。',
+    where: 'IBKR 組合單確認頁會顯示「Credit / Debit」或正負現金流；Futu 會顯示「淨收入 / 淨支出」。',
+    unit: '揀選 CREDIT（收錢）或 DEBIT（畀錢）。',
+    example: 'Sell 100P + Buy 95P（Bull Put Spread）正常係 Net Credit；Buy 100P + Sell 95P（Bear Put Spread）正常係 Net Debit。',
+    mistakes: '揀咗 Bear Put 腿但仍留住 Net Credit，系統 V2.1 會立即出紅色警告並停算。',
+  },
+  price: {
+    title: '每股組合淨報價 ($)',
+    what: '每 1 股（即未乘 100 乘數前）嘅期權或價差組合淨價。',
+    where: 'IBKR 組合報價頁嘅 Mid / Limit Price；Futu 組合落單頁嘅「價格」欄。',
+    unit: '必須填「每股價格」，唔好填成張單總金額！系統會自動乘以乘數 100 及組數。',
+    example: '收 $200 一組（乘數 100）→ 呢格應該填 2.00（唔係 200）。',
+    mistakes: '最常見兩大錯誤：① 將總金額 $200 當每股價填咗 200；② 將正股股價（例如 $595）填咗入期權金欄。',
+  },
+  sets: {
+    title: '組數 Sets（合約套數）',
+    what: '你打算開幾多套完整組合（例如 2 組 Bull Put = 2 張短 Put + 2 張長 Put）。',
+    where: 'IBKR 落單頁 Quantity；Futu 落單頁「數量（張）」。',
+    unit: '正整數套數（不可為 0 或負數）。',
+    example: '做 2 組 XSP Bull Put Spread → 填 2。',
+    mistakes: '組合有 2 條腿，誤以為 1 組要填 2，令總風險重複計多一倍。',
+  },
+  multiplier: {
+    title: '合約乘數 Multiplier',
+    what: '每張期權合約代表嘅正股股數或指數倍數。',
+    where: 'IBKR 合約詳情「Multiplier」；Futu 期權合約資料「合約乘數」。',
+    unit: '數字（標準美股／ETF／XSP／SPX 期權通常係 100）。',
+    example: '標準美股期權填 100；部分迷你合約（Mini）可能係 10。',
+    mistakes: '遇到拆股後非標準合約（調整合約）仍照用 100，導致盈虧同接貨額計錯。',
+  },
+  fees: {
+    title: '估計開平總費用 ($)',
+    what: '開倉加平倉成個來回預計嘅總佣金、交易所費同平台費（美元總額）。',
+    where: 'IBKR 落單預覽「Commission」× 2；Futu 落單頁費用明細 × 2。',
+    unit: '成張單來回總美元金額（唔係每股）。',
+    example: '2 組開倉 $2 + 平倉 $2 → 填 4.00。',
+    mistakes: '忘記計雙邊（開倉＋平倉）費用，或細價期權手續費食晒大部分利潤。',
+  },
+  tp_mode: {
+    title: '止賺／平倉計算機',
+    what: '幫你計出目標盈利百分比對應嘅平倉限價單價格，並標示清楚逐腿係 Buy to Close 定 Sell to Close。',
+    where: '計好後去 IBKR / Futu 現有持倉點「Close Position（平倉）」輸入限價（Limit）。',
+    unit: '輸出的限價係「每股價格」，已按 Tick Size 取整（買回向下取整、賣出向上取整）。',
+    example: 'Bull Put 收 $2.00，想賺 50% → 設 Buy to Close 限價 $1.00 買回。',
+    mistakes: '唔係去「平倉」，反而自己重新開一張相反方向嘅新倉，結果鎖死資金或加倍風險。',
+  },
+  debit_mode: {
+    title: 'Debit Spread 兩種止賺模式分別',
+    what: '買方價差（如 Bull Call / Bear Put）有兩種常見止賺口徑：模式 A 以你付出嘅成本 D 計回報率；模式 B 以到期最大盈利 (W − D) 嘅比例計算。',
+    where: '按個人交易習慣選擇；券商 App 通常顯示按成本計算嘅浮盈百分比（接近模式 A）。',
+    unit: '百分比 %。',
+    example: 'W=5, D=2（最大毛利 3）：50% 目標下，模式 A（成本回報 50%）= $3.00（賺 $1）；模式 B（最大盈利 50%）= $3.50（賺 $1.50）。',
+    mistakes: '喺模式 A 填 200%（需要 $6.00），但價差闊度 W 只有 $5.00，根本冇可能喺到期收益範圍內達成。',
+  },
+  tick: {
+    title: '價位單位 Tick Size',
+    what: '交易所容許嘅最小報價跳動單位（例如 $0.01 或 $0.05）。',
+    where: 'IBKR / Futu 落單頁調整價格時每次加減嘅最小格數。',
+    unit: '每股美元單位（未知可揀「未知」，系統不會胡亂取整）。',
+    example: 'SPY/XSP 多數 $0.01；部分低流動性或高價期權係 $0.05 或 $0.10。',
+    mistakes: '買回平倉錯用四捨五入或向上取整，導致實際賺少過目標；本系統買回一律向下取整、賣出一律向上取整。',
+  },
+  current_close: {
+    title: '目前平倉市價 ($)',
+    what: '你依家如果想即刻平倉，市場報緊嘅組合每股價格（選填）。',
+    where: 'IBKR / Futu 持倉頁對應期權組合嘅即時 Mid（Bid/Ask 中間價）。',
+    unit: '每股價格（唔係總盈虧）。',
+    example: '開倉收 $2.00，依家平倉報 $0.80 → 填 0.80，系統即時算出目前賺 $120（60%）及尚餘最大盈利 $80。',
+    mistakes: '直接抄 Last Price（最後成交價），喺冷門期權 Last Price 可能係幾小時前嘅過時價。',
+  },
+  verified_cash: {
+    title: '已核實接貨現金（Cash-Secured Put）',
+    what: '你戶口入面確實預留好、隨時夠錢接貨嘅美元現金。',
+    where: 'IBKR Account 頁「Settled Cash / Available Funds」；Futu「現金購買力」。',
+    unit: '總美元金額（接貨需要 = 行使價 × 乘數 × 張數）。',
+    example: 'Sell 1 張 $100 Put（乘數 100）需 $10,000 → 夠錢先填 10000。',
+    mistakes: '戶口無夠現金但當自己做緊 Cash-Secured Put，其實係用緊保證金 Margin Short Put。',
+  },
+  verified_shares: {
+    title: '已核實可交持股數（Covered Call）',
+    what: '你戶口入面確實持有、且未被其他 Call 鎖定嘅正股股數。',
+    where: 'IBKR / Futu 持倉頁正股數量（每 1 張 Short Call 需要 100 股）。',
+    unit: '股數（整數）。',
+    example: '持有 100 股 TQQQ → 填 100；賣 2 張 Call 就會即刻警告第 2 張屬裸賣 Call。',
+    mistakes: '以為戶口有現金就等於 Covered Call，或者無計清楚已經賣咗幾張 Call 導致超賣變裸 Call。',
+  },
+  settlement: {
+    title: 'AM 結算 vs PM 結算',
+    what: '期權到期日結算價嘅決定時間與最後交易截止時間。',
+    where: 'IBKR 合約規格「Settlement」；CBOE / 交易所合約說明。',
+    unit: 'AM（早上開市結算）、PM（收市結算）或未知。',
+    example: '月結標準 SPX 多數係 AM 結算（通常週四收市就停交易！）；XSP、SPXW、SPY 屬 PM 結算。',
+    mistakes: '以為所有 0DTE 期權都可以交易到美東 16:00，結果 AM 結算合約週五朝早已經停晒交易。',
+  },
+};
+
+export function initOrderCheck(strategies, onSendToTrade, healthInfo = null) {
   cachedStrategies = strategies || [];
   onSendToTradeCallback = onSendToTrade;
 
+  if (healthInfo) {
+    if (healthInfo.default_expiry_ny) defaultExpiryNy = healthInfo.default_expiry_ny;
+    if (healthInfo.default_far_expiry_ny) defaultFarExpiryNy = healthInfo.default_far_expiry_ny;
+    isNyMarketOpen = Boolean(healthInfo.is_ny_market_open);
+  }
+  ocLegs = [
+    { asset_class: 'OPTION', right: 'PUT', side: 'SELL', strike: '100', expiry: defaultExpiryNy, ratio: '1', multiplier: '100' },
+    { asset_class: 'OPTION', right: 'PUT', side: 'BUY', strike: '95', expiry: defaultExpiryNy, ratio: '1', multiplier: '100' },
+  ];
+
+  // After-hours default checkbox for OCR
+  const ssAfter = document.getElementById('ssAfterHours');
+  if (ssAfter) ssAfter.checked = !isNyMarketOpen;
+
   const tplSel = document.getElementById('ocTemplateSelect');
-  tplSel.innerHTML = '<option value="">— 載入策略範本 (S01–S14 / 個人) —</option>' +
+  tplSel.innerHTML = '<option value="">— 載入策略範本 (S01–S14 / 進階) —</option>' +
     cachedStrategies.map((s) => `<option value="${esc(s.id)}">${esc(s.id)}｜${esc(s.name_zh)} (${esc(s.excel_cell)})</option>`).join('');
 
   tplSel.addEventListener('change', () => {
@@ -21,33 +164,92 @@ export function initOrderCheck(strategies, onSendToTrade) {
     loadStrategyIntoOrderCheck(tplSel.value);
   });
 
-  document.getElementById('btnAddOcLeg').addEventListener('click', () => {
-    ocLegs.push({ asset_class: 'OPTION', right: 'PUT', side: 'BUY', strike: '95', expiry: '2026-11-20', ratio: '1', multiplier: '100' });
-    renderLegsEditor();
-    runOrderCheck();
+  // Bind immediate stale-clearing + recalculation on ALL inputs & selects
+  const watchedIds = [
+    'ocIntent', 'ocMode', 'ocSymbol', 'ocNetType', 'ocPrice', 'ocSets', 'ocMult', 'ocFees',
+    'ocCustomTpPct', 'ocTargetNetDollars', 'ocDebitMode', 'ocTick', 'ocTickCustom',
+    'ocCurrentClosePrice', 'ocPriceSource', 'ocIncludeFees',
+    'ocVerifiedCash', 'ocVerifiedShares', 'ocSettlementSession', 'ocSpotRef',
+    'gkSpot', 'gkStrike', 'gkDte', 'gkIv', 'gkRate',
+  ];
+  watchedIds.forEach((id) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    const handler = () => {
+      if (id === 'ocTick') {
+        const wrap = document.getElementById('ocTickCustomWrap');
+        if (wrap) wrap.classList.toggle('hidden', el.value !== 'CUSTOM');
+      }
+      markDirtyAndSchedule();
+    };
+    el.addEventListener('input', handler);
+    el.addEventListener('change', handler);
   });
 
-  document.getElementById('btnRunOrderCheck').addEventListener('click', runOrderCheck);
+  // Quick TP % chips
+  document.querySelectorAll('#tpQuickChips .tp-chip').forEach((chip) => {
+    chip.addEventListener('click', () => {
+      chip.classList.toggle('active');
+      markDirtyAndSchedule();
+    });
+  });
 
-  document.getElementById('btnPresetT05').addEventListener('click', () => {
+  // Inline '?' Help popovers
+  document.querySelectorAll('.help-q').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const info = FIELD_HELP[btn.dataset.help];
+      if (!info) return;
+      openModal(`❓ 教學說明：${info.title}`, `
+        <div class="pos-card" style="display:flex;flex-direction:column;gap:8px;">
+          <div><strong>1. 呢個數字／欄位係乜：</strong><br/>${esc(info.what)}</div>
+          <div><strong>2. 喺 IBKR / Futu 邊度搵：</strong><br/>${esc(info.where)}</div>
+          <div><strong>3. 應該填每股價格定總金額：</strong><br/>${esc(info.unit)}</div>
+          <div><strong>4. 實際輸入例子：</strong><br/>${esc(info.example)}</div>
+          <div class="alert-item warn"><strong>5. 常見錯誤：</strong>${esc(info.mistakes)}</div>
+        </div>
+      `);
+    });
+  });
+
+  document.getElementById('btnAddOcLeg').addEventListener('click', () => {
+    ocLegs.push({ asset_class: 'OPTION', right: 'PUT', side: 'BUY', strike: '95', expiry: defaultExpiryNy, ratio: '1', multiplier: '100' });
+    renderLegsEditor();
+    markDirtyAndSchedule(true);
+  });
+
+  document.getElementById('btnRunOrderCheck').addEventListener('click', () => {
+    clearTimeout(ocDebounceTimer);
+    runOrderCheck(++ocReqSeq);
+  });
+
+  document.getElementById('btnJumpToResult').addEventListener('click', () => {
+    document.getElementById('ocResultCard')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  });
+
+  // BUG 01 Reproduction Preset (Bull Put intent + Bear Put legs + Net Credit $2 -> RED BLOCK!)
+  document.getElementById('btnPresetBug01').addEventListener('click', () => {
+    document.getElementById('ocMode').value = 'NEW_TRADE';
     document.getElementById('ocIntent').value = 'S04';
     document.getElementById('ocSymbol').value = 'TEST';
-    document.getElementById('ocNetType').value = 'DEBIT';
-    document.getElementById('ocPrice').value = '4.44';
+    document.getElementById('ocNetType').value = 'CREDIT';
+    document.getElementById('ocPrice').value = '2.00';
     document.getElementById('ocSets').value = '1';
+    document.getElementById('ocMult').value = '100';
     document.getElementById('ocFees').value = '0';
     ocLegs = [
-      { asset_class: 'OPTION', right: 'PUT', side: 'BUY', strike: '100', expiry: '2026-11-20', ratio: '1', multiplier: '100' },
-      { asset_class: 'OPTION', right: 'PUT', side: 'SELL', strike: '95', expiry: '2026-11-20', ratio: '1', multiplier: '100' },
+      { asset_class: 'OPTION', right: 'PUT', side: 'SELL', strike: '95', expiry: defaultExpiryNy, ratio: '1', multiplier: '100' },
+      { asset_class: 'OPTION', right: 'PUT', side: 'BUY', strike: '100', expiry: defaultExpiryNy, ratio: '1', multiplier: '100' },
     ];
     renderLegsEditor();
-    runOrderCheck();
-    showToast('已載入 T05 方向倒轉示範：意圖 Bull Put，實際輸入 Bear Put');
+    markDirtyAndSchedule(true);
+    showToast('已載入方向與收付衝突測試：意圖 Bull Put，實際 Sell 95P + Buy 100P 並輸入 Credit $2');
   });
 
   document.getElementById('btnPresetT10').addEventListener('click', () => {
     loadStrategyIntoOrderCheck('PERSONAL_MC_2_1');
-    showToast('已載入 麥記全餐（個人 2:1 NVDA 範本，無預填報價與持股）');
+    showToast('已載入 麥記全餐（個人 2:1 NVDA 範本）');
   });
 
   document.getElementById('btnSendToTrade').addEventListener('click', () => {
@@ -56,61 +258,90 @@ export function initOrderCheck(strategies, onSendToTrade) {
     }
   });
 
-  initScreenshotRedactor();
+  initScreenshotAndOcr();
   renderLegsEditor();
-  runOrderCheck();
+  runOrderCheck(++ocReqSeq);
+}
+
+export function getDefaultExpiryNy() {
+  return defaultExpiryNy;
 }
 
 export function loadStrategyIntoOrderCheck(strategyId) {
   const s = cachedStrategies.find((x) => x.id === strategyId);
   if (!s) return;
-  document.getElementById('ocIntent').value = s.id === 'PERSONAL_MC_2_1' || s.id === 'EXTRA_CALENDAR' ? 'UNDECIDED' : s.id;
-  document.getElementById('ocSymbol').value = s.default_symbol || 'TEST';
+  const intentSel = document.getElementById('ocIntent');
+  const hasOption = Array.from(intentSel.options).some((o) => o.value === s.id);
+  intentSel.value = hasOption ? s.id : 'UNDECIDED';
+  document.getElementById('ocMode').value = 'NEW_TRADE';
+  document.getElementById('ocSymbol').value = s.default_symbol || 'XSP';
   document.getElementById('ocNetType').value = s.cashflow_type === 'CREDIT' ? 'CREDIT' : 'DEBIT';
-  document.getElementById('ocPrice').value = s.id === 'PERSONAL_MC_2_1' ? '0.00' : (s.cashflow_type === 'CREDIT' ? '1.20' : '2.00');
+  document.getElementById('ocPrice').value = s.id === 'PERSONAL_MC_2_1' ? '3.50' : (s.cashflow_type === 'CREDIT' ? '2.00' : '2.00');
   document.getElementById('ocSets').value = '1';
+  document.getElementById('ocMult').value = '100';
   document.getElementById('ocFees').value = '0';
   ocLegs = (s.default_legs || []).map((l) => ({
     asset_class: l.asset_class || 'OPTION',
     right: l.right || 'PUT',
     side: l.side || 'SELL',
     strike: l.strike || '100',
-    expiry: l.asset_class === 'STOCK' ? '' : (l.expiry_role === 'FAR' ? '2028-01-21' : '2026-11-20'),
+    expiry: l.asset_class === 'STOCK' ? '' : (l.expiry_role === 'FAR' ? defaultFarExpiryNy : defaultExpiryNy),
     ratio: l.ratio || '1',
     multiplier: l.multiplier || (l.asset_class === 'STOCK' ? '1' : '100'),
   }));
   renderLegsEditor();
-  runOrderCheck();
+  markDirtyAndSchedule(true);
+}
+
+function clearPayoffCanvas(msg = '資料已修改，正在重新計算…') {
+  const canvas = document.getElementById('payoffCanvas');
+  if (canvas) {
+    const ctx = canvas.getContext('2d');
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+  }
+  const readout = document.getElementById('chartHoverReadout');
+  if (readout) readout.textContent = msg;
+}
+
+function markDirtyAndSchedule(immediate = false) {
+  const seq = ++ocReqSeq;
+  const out = document.getElementById('ocResultArea');
+  if (out) {
+    out.innerHTML = `<div class="stale-banner" data-state="recalculating">⏳ 資料已修改，正在重新計算…（已清除舊結果，絕不混合顯示）</div>`;
+  }
+  clearPayoffCanvas('資料已修改，正在重新計算…');
+  clearTimeout(ocDebounceTimer);
+  ocDebounceTimer = setTimeout(() => runOrderCheck(seq), immediate ? 20 : 180);
 }
 
 function renderLegsEditor() {
   const container = document.getElementById('ocLegsList');
   container.innerHTML = ocLegs.map((leg, idx) => `
     <div class="leg-row" data-idx="${idx}">
-      <select data-field="asset_class">
+      <select data-field="asset_class" aria-label="資產類型">
         <option value="OPTION" ${leg.asset_class === 'OPTION' ? 'selected' : ''}>期權</option>
         <option value="STOCK" ${leg.asset_class === 'STOCK' ? 'selected' : ''}>正股</option>
       </select>
-      <select data-field="side">
+      <select data-field="side" aria-label="買賣方向">
         <option value="SELL" ${leg.side === 'SELL' ? 'selected' : ''}>賣出 STO</option>
         <option value="BUY" ${leg.side === 'BUY' ? 'selected' : ''}>買入 BTO</option>
       </select>
-      <select data-field="right" ${leg.asset_class === 'STOCK' ? 'disabled' : ''}>
+      <select data-field="right" aria-label="Call或Put" ${leg.asset_class === 'STOCK' ? 'disabled' : ''}>
         <option value="PUT" ${leg.right === 'PUT' ? 'selected' : ''}>Put</option>
         <option value="CALL" ${leg.right === 'CALL' ? 'selected' : ''}>Call</option>
         <option value="STOCK" ${leg.right === 'STOCK' ? 'selected' : ''}>Stock</option>
       </select>
-      <input data-field="strike" type="number" step="0.5" value="${esc(leg.strike)}" title="行使價／持股成本" placeholder="行使價" />
-      <input data-field="expiry" type="date" value="${esc(leg.expiry || '')}" ${leg.asset_class === 'STOCK' ? 'disabled' : ''} />
-      <input data-field="ratio" type="number" min="1" step="1" value="${esc(leg.ratio || 1)}" title="比例／股數" />
-      <button type="button" class="btn btn-small btn-del-leg" data-idx="${idx}">✕</button>
+      <input data-field="strike" type="number" step="0.5" value="${esc(leg.strike)}" aria-label="行使價" placeholder="行使價" />
+      <input data-field="expiry" type="date" value="${esc(leg.expiry || '')}" aria-label="到期日" ${leg.asset_class === 'STOCK' ? 'disabled' : ''} />
+      <input data-field="ratio" type="number" min="1" step="1" value="${esc(leg.ratio || 1)}" aria-label="比例" title="比例／股數" />
+      <button type="button" class="btn btn-small btn-del-leg" data-idx="${idx}" aria-label="刪除此腿">✕</button>
     </div>
   `).join('');
 
   container.querySelectorAll('.leg-row').forEach((row) => {
     const idx = Number(row.dataset.idx);
     row.querySelectorAll('select, input').forEach((el) => {
-      el.addEventListener('change', () => {
+      const updateField = () => {
         const f = el.dataset.field;
         ocLegs[idx][f] = el.value;
         if (f === 'asset_class') {
@@ -123,12 +354,14 @@ function renderLegsEditor() {
             ocLegs[idx].right = 'PUT';
             ocLegs[idx].multiplier = '100';
             ocLegs[idx].ratio = '1';
-            ocLegs[idx].expiry = '2026-11-20';
+            ocLegs[idx].expiry = defaultExpiryNy;
           }
           renderLegsEditor();
         }
-        runOrderCheck();
-      });
+        markDirtyAndSchedule();
+      };
+      el.addEventListener('input', updateField);
+      el.addEventListener('change', updateField);
     });
   });
   container.querySelectorAll('.btn-del-leg').forEach((btn) => {
@@ -136,13 +369,13 @@ function renderLegsEditor() {
       if (ocLegs.length <= 1) return;
       ocLegs.splice(Number(btn.dataset.idx), 1);
       renderLegsEditor();
-      runOrderCheck();
+      markDirtyAndSchedule(true);
     });
   });
 }
 
 function collectOrderCheckPayload() {
-  const sym = (document.getElementById('ocSymbol').value || 'TEST').trim().toUpperCase();
+  const sym = (document.getElementById('ocSymbol').value || 'XSP').trim().toUpperCase();
   const mult = document.getElementById('ocMult').value || '100';
   const legs = ocLegs.map((l) => ({
     ...l,
@@ -150,13 +383,27 @@ function collectOrderCheckPayload() {
     multiplier: l.asset_class === 'STOCK' ? '1' : mult,
     open_action: l.asset_class === 'STOCK' ? l.side : (l.side === 'SELL' ? 'STO' : 'BTO'),
   }));
+
+  const tickSel = document.getElementById('ocTick').value;
+  let tickVal = null;
+  if (tickSel === 'CUSTOM') {
+    tickVal = document.getElementById('ocTickCustom').value || null;
+  } else if (tickSel) {
+    tickVal = tickSel;
+  }
+
+  const activeChips = Array.from(document.querySelectorAll('#tpQuickChips .tp-chip.active')).map((c) => c.dataset.pct);
   const gkSpot = document.getElementById('gkSpot').value;
   const gkStrike = document.getElementById('gkStrike').value;
   const gkDte = document.getElementById('gkDte').value;
   const gkIv = document.getElementById('gkIv').value;
+  const gkRate = document.getElementById('gkRate').value;
   const firstOpt = legs.find((l) => l.asset_class === 'OPTION');
+
   return {
     intended_strategy: document.getElementById('ocIntent').value,
+    mode: document.getElementById('ocMode').value,
+    settlement_session: document.getElementById('ocSettlementSession').value || null,
     symbol: sym,
     legs,
     net_type: document.getElementById('ocNetType').value,
@@ -164,8 +411,14 @@ function collectOrderCheckPayload() {
     sets: document.getElementById('ocSets').value || '1',
     multiplier: mult,
     total_fees: document.getElementById('ocFees').value || '0',
-    tick_size: document.getElementById('ocTick').value || null,
+    tick_size: tickVal,
     include_fees_in_tp: document.getElementById('ocIncludeFees').checked,
+    target_pcts: activeChips.length ? activeChips : ['50', '60', '70'],
+    custom_tp_pct: document.getElementById('ocCustomTpPct').value || null,
+    debit_mode: document.getElementById('ocDebitMode').value,
+    current_close_price: document.getElementById('ocCurrentClosePrice').value || null,
+    spot_price: document.getElementById('ocSpotRef').value || gkSpot || null,
+    price_source: document.getElementById('ocPriceSource').value,
     target_net_profit_dollars: document.getElementById('ocTargetNetDollars').value || null,
     verified_cash: document.getElementById('ocVerifiedCash').value || null,
     verified_stock_shares: document.getElementById('ocVerifiedShares').value || null,
@@ -176,31 +429,112 @@ function collectOrderCheckPayload() {
       strike: gkStrike || null,
       dte: gkDte || null,
       iv: gkIv || null,
+      rate: gkRate || 0.045,
     } : null,
   };
 }
 
-export async function runOrderCheck() {
+function renderSafetyBanner(safety) {
+  if (!safety) return '';
+  const cls = safety.level === 'RED' ? 'safety-red' : (safety.level === 'YELLOW' ? 'safety-yellow' : 'safety-green');
+  const items = [
+    ...(safety.red_items || []).map((x) => `<li><strong>[停止]</strong> ${esc(x)}</li>`),
+    ...(safety.yellow_items || []).map((x) => `<li><strong>[核對]</strong> ${esc(x)}</li>`),
+    ...(safety.info_items || []).map((x) => `<li>${esc(x)}</li>`),
+  ];
+  return `
+    <div class="safety-banner ${cls}" data-safety-level="${esc(safety.level)}">
+      <div class="safety-title">${esc(safety.title)}</div>
+      <div class="safety-disclaimer">${esc(safety.disclaimer)}</div>
+      ${items.length ? `<ul class="safety-list">${items.join('')}</ul>` : ''}
+    </div>
+  `;
+}
+
+export async function runOrderCheck(seq = ocReqSeq) {
   const out = document.getElementById('ocResultArea');
+  const chartWrap = document.getElementById('payoffChartWrap');
   try {
     const payload = collectOrderCheckPayload();
     const res = await api('/api/order-check', { method: 'POST', body: payload });
+    if (seq !== ocReqSeq) return; // Discard stale async response!
+
     const pf = res.payoff;
     const rec = pf.recognized;
     const qc = res.quote_clarification;
     const tp = res.take_profit;
+    const ic = res.intent_check || {};
+    const safety = res.safety;
 
-    let html = '';
-    if (res.intent_check && !res.intent_check.matches_intent) {
-      html += `<div class="alert-item danger" style="margin-bottom:10px;"><strong>${esc(res.intent_check.alert)}</strong></div>`;
+    let html = renderSafetyBanner(safety);
+
+    // BUG 01 / P0 HARD STOP: NEVER display max profit, max loss, breakeven, profit targets, chart, or executable close prices!
+    if (res.calculation_blocked) {
+      if (chartWrap) chartWrap.classList.add('hidden');
+      clearPayoffCanvas('計算已阻止：請先修正方向或輸入矛盾');
+
+      const opts = ic.recovery_options || [];
+      html += `
+        <div class="pos-card" data-blocked="true" style="border-color: var(--danger);">
+          <div class="pos-top">
+            <div><span class="tag tag-danger">已停止計算</span> <strong>實際識別結構：${esc(rec.strategy_name)}</strong></div>
+            <span class="tag tag-neutral">原輸入：Net ${esc(payload.net_type)}</span>
+          </div>
+          <p style="margin:8px 0;font-weight:700;color:#ffe4e6;">${esc(ic.alert || pf.block_reason)}</p>
+          <p class="muted-note">系統已立即停止輸出最大盈利、最大虧損、Breakeven、止賺平倉價及盈虧圖，亦不會靜默交換你輸入的 Long / Short 或修改真實交易紀錄。</p>
+          ${opts.length ? `
+            <div class="btn-row" id="recoveryBtns">
+              <button type="button" class="btn btn-primary" id="btnRecoverFixSim">按原本意圖建立修正模擬副本</button>
+              <button type="button" class="btn btn-secondary" id="btnRecoverKeepActual">保留實際方向重新核對收付</button>
+            </div>
+          ` : ''}
+        </div>
+      `;
+      out.innerHTML = html;
+
+      // Wire the 2 required recovery options
+      const fixOpt = opts.find((o) => o.action === 'FIX_TO_INTENT_SIM');
+      const keepOpt = opts.find((o) => o.action === 'KEEP_ACTUAL_RECHECK_CASHFLOW');
+      const btnFix = document.getElementById('btnRecoverFixSim');
+      if (btnFix) {
+        btnFix.addEventListener('click', () => {
+          if (fixOpt && fixOpt.sim_copy) {
+            ocLegs = fixOpt.sim_copy.legs.map((l) => ({ ...l }));
+            document.getElementById('ocNetType').value = fixOpt.sim_copy.net_type;
+            renderLegsEditor();
+            showToast('已按原本意圖建立修正模擬副本（原有真實紀錄完全不變）');
+            markDirtyAndSchedule(true);
+          } else {
+            loadStrategyIntoOrderCheck(document.getElementById('ocIntent').value);
+            showToast('已按原本意圖建立修正模擬副本');
+          }
+        });
+      }
+      const btnKeep = document.getElementById('btnRecoverKeepActual');
+      if (btnKeep) {
+        btnKeep.addEventListener('click', () => {
+          if (keepOpt && keepOpt.expected_net_type) {
+            document.getElementById('ocNetType').value = keepOpt.expected_net_type;
+            showToast(`已保留實際合約腿方向，並將收付方向改為 Net ${keepOpt.expected_net_type} 重新核對`);
+            markDirtyAndSchedule(true);
+          } else {
+            document.getElementById('ocNetType').focus();
+            showToast('請重新核對上方開倉收付方向（Credit / Debit）');
+          }
+        });
+      }
+      return;
     }
+
+    // Calculation passed hard guards -> show chart if curve exists
+    if (chartWrap) chartWrap.classList.toggle('hidden', !(pf.curve && pf.curve.length));
 
     const dirBadge = payload.net_type === 'CREDIT'
       ? '<span class="tag tag-credit">↓ 開倉收錢 CREDIT</span>'
       : '<span class="tag tag-debit">↑ 開倉畀錢 DEBIT</span>';
 
     html += `
-      <div class="pos-card" style="margin-bottom:10px;">
+      <div class="pos-card" data-blocked="false" style="margin-bottom:10px;">
         <div class="pos-top">
           <div>
             <span class="tag tag-info">${esc(rec.strategy_code)}</span>
@@ -209,51 +543,78 @@ export async function runOrderCheck() {
           ${dirBadge}
         </div>
         <div class="kv-row" style="margin-top:8px;"><span>每股報價 / 每組金額 / 成張單總額</span><span class="mono">$${esc(qc.per_share_quote)} ／ $${esc(qc.per_set_amount)} ／ <strong>$${esc(qc.total_order_amount)}</strong></span></div>
-        <div class="kv-row"><span>到期最大毛利 / 扣費淨利</span><span class="mono val-pos">${pf.has_unbounded_profit ? '理論無上限' : `${fmtUsd(pf.max_gross_profit)} ／ ${fmtUsd(pf.max_net_profit)}`}</span></div>
+        <div class="kv-row"><span>到期最大毛利 / 扣費後淨利</span><span class="mono val-pos">${pf.has_unbounded_profit ? '理論無上限' : `${fmtUsd(pf.max_gross_profit)} ／ ${fmtUsd(pf.max_net_profit)}`}</span></div>
         <div class="kv-row"><span>理論最大毛虧 / 連費最壞虧損</span><span class="mono val-neg">${pf.has_unbounded_loss ? '⚠️ 無上限（須核對券商保證金）' : `${fmtUsd(pf.max_gross_loss)} ／ ${fmtUsd(pf.max_net_loss)}`}</span></div>
-        <div class="kv-row"><span>打和點 Breakeven（毛）</span><span class="mono">${(pf.breakevens_gross || []).length ? pf.breakevens_gross.join(' / ') : '見跨期／無固定點'}</span></div>
-        <div class="kv-row"><span>交割口徑</span><span>${rec.settlement_style === 'CASH_EUROPEAN' ? '歐式現金結算（不接貨／不交股）' : '美式實物交收（留意指派與除息）'}</span></div>
+        <div class="kv-row"><span>打和點 Breakeven（毛 / 扣費淨）</span><span class="mono">${(pf.breakevens_gross || []).length ? `${pf.breakevens_gross.join(' / ')}${(pf.breakevens_net || []).length ? ` （淨：${pf.breakevens_net.join(' / ')}）` : ''}` : '見跨期／無固定點'}</span></div>
+        <div class="kv-row"><span>交割口徑 / 結算時段</span><span>${rec.settlement_style === 'CASH_EUROPEAN' ? '歐式現金結算' : '美式實物交收'} ｜ <strong>${esc(rec.settlement_session === 'AM' ? 'AM 開市結算' : (rec.settlement_session === 'PM' ? 'PM 收市結算' : '未知（請人工核對）'))}</strong></span></div>
       </div>
     `;
 
-    if (pf.same_expiry_formula_blocked) {
-      html += `<div class="alert-item warn" style="margin-bottom:10px;">⚠️ ${esc(pf.block_reason)}</div>`;
-    }
-    if (rec.warnings && rec.warnings.length) {
-      html += `<div class="alerts-list" style="margin-bottom:10px;">${rec.warnings.map((w) => `<div class="alert-item ${w.includes('裸賣') || w.includes('警告') ? 'danger' : 'warn'}">${esc(w)}</div>`).join('')}</div>`;
+    // Expiry / 0DTE / Multi-expiry alerts
+    const allNotes = [...(pf.expiry_alerts || []), ...(pf.same_expiry_formula_blocked && pf.block_reason ? [pf.block_reason] : []), ...(rec.warnings || [])];
+    if (allNotes.length) {
+      html += `<div class="alerts-list" style="margin-bottom:10px;">${allNotes.map((w) => `<div class="alert-item ${w.includes('裸賣') || w.includes('警告') || w.includes('0DTE') ? 'danger' : 'warn'}">${esc(w)}</div>`).join('')}</div>`;
     }
 
-    // Take Profit Table
-    html += `<div class="pos-card" style="margin-bottom:10px;">
-      <div class="pos-top"><strong>止盈平倉限價建議（${esc(tp.closing_action)}）</strong><span class="tag tag-neutral">價位 ${esc(tp.tick_size || '未知')}</span></div>
-      <div class="muted-note" style="margin:4px 0;">平倉逐腿方向（先對現倉，絕不反開新倉）：${(tp.closing_legs || []).map((l) => `<span class="tag tag-info">${esc(l.label)}</span>`).join(' ')}</div>
-    `;
-    if (tp.unbounded_or_no_width) {
-      html += `<p class="muted-note">${esc(tp.message)}</p>`;
-    } else {
-      html += `<table class="data-table"><thead><tr><th>目標毛利</th><th>未取整</th><th>限價/股</th><th>平倉總收付</th><th>備註</th></tr></thead><tbody>`;
-      (tp.targets || []).forEach((t) => {
-        html += `<tr>
-          <td class="mono">${esc(t.target_pct)}% (${fmtUsd(t.target_gross_profit)})</td>
-          <td class="mono">${esc(t.raw_limit_per_share)}</td>
-          <td class="mono"><strong>${t.limit_price_per_share !== null ? `$${esc(t.limit_price_per_share)}` : '不可達／未取整'}</strong></td>
-          <td class="mono">${t.total_close_cashflow !== null ? fmtUsd(t.total_close_cashflow, true) : '—'}</td>
-          <td>${esc(t.rounding_note)}</td>
-        </tr>`;
-      });
-      if (tp.custom_net_profit_target) {
-        const c = tp.custom_net_profit_target;
-        html += `<tr>
-          <td class="mono"><strong>自訂淨賺 ${fmtUsd(c.target_net_profit)}</strong></td>
-          <td class="mono">${esc(c.raw_limit_per_share)}</td>
-          <td class="mono"><strong>${c.limit_price_per_share !== null ? `$${esc(c.limit_price_per_share)}` : '不可達'}</strong></td>
-          <td class="mono">${c.total_close_cashflow !== null ? fmtUsd(c.total_close_cashflow, true) : '—'}</td>
-          <td>含開平費用扣減後</td>
-        </tr>`;
+    // Take-Profit Calculator Output
+    if (tp && !tp.blocked) {
+      const ls = tp.live_summary || {};
+      html += `<div class="pos-card" style="margin-bottom:10px;">
+        <div class="pos-top">
+          <strong>🎯 止賺平倉限價表（${esc(tp.closing_action)}）</strong>
+          <span class="tag tag-neutral">價位 Tick: ${esc(tp.tick_size || '未知')}</span>
+        </div>
+        <div style="margin:6px 0;">
+          <div class="kv-row"><span>${esc(ls.entry_direction || '開倉實收／實付')}</span><strong class="mono">${fmtUsd(ls.entry_total_cashflow, true)}</strong></div>
+          <div class="kv-row"><span>目前平倉成本 / 現值</span><span class="mono">${ls.current_close_cost !== null && ls.current_close_cost !== undefined ? `${fmtUsd(ls.current_close_cost)}（每股 $${esc(ls.current_close_price)}）` : '未輸入目前平倉市價'}</span></div>
+          ${ls.current_gross_pnl !== null && ls.current_gross_pnl !== undefined ? `
+            <div class="kv-row"><span>目前盈利（未扣費 / 扣費後）</span><strong class="mono ${pnlClass(ls.current_net_pnl)}">${fmtUsd(ls.current_gross_pnl, true)} ／ ${fmtUsd(ls.current_net_pnl, true)}（${esc(ls.current_profit_pct || '—')}%）</strong></div>
+          ` : ''}
+          <div class="kv-row"><span>尚餘最大毛利 / 最大潛在虧損</span><span class="mono">${ls.remaining_max_gross_profit !== null && ls.remaining_max_gross_profit !== undefined ? fmtUsd(ls.remaining_max_gross_profit) : '無固定上限'} ／ ${ls.max_potential_loss !== null && ls.max_potential_loss !== undefined ? fmtUsd(ls.max_potential_loss) : '須核對券商'}</span></div>
+        </div>
+        <div class="muted-note" style="margin:6px 0;">
+          平倉逐腿方向（先對現倉，絕不開反方向新倉）：<br/>
+          ${(tp.closing_legs || []).map((l) => `<span class="tag tag-info" style="margin-top:4px;">${esc(l.label)} — ${esc(l.close_action_full)}</span>`).join(' ')}
+        </div>
+      `;
+
+      if (tp.mode_explanation) {
+        html += `<div class="alert-item" style="margin:6px 0;font-size:12px;">
+          <div><strong>目前模式：${tp.debit_mode === 'COST_ROI' ? '模式 A（按開倉成本回報率）' : '模式 B（按到期最大盈利比例）'}</strong></div>
+          <div>• ${esc(tp.mode_explanation.COST_ROI)}</div>
+          <div>• ${esc(tp.mode_explanation.MAX_PROFIT_PCT)}</div>
+        </div>`;
       }
-      html += `</tbody></table><p class="muted-note" style="margin-top:6px;">${esc(tp.disclaimer)}</p>`;
+
+      if (tp.unbounded_or_no_width) {
+        html += `<p class="muted-note">${esc(tp.message)}</p>`;
+      } else {
+        html += `<div class="table-scroll"><table class="data-table"><thead><tr><th>目標 %</th><th>未取整</th><th>平倉限價/股</th><th>平倉總收付</th><th>扣費後盈利</th><th>備註</th></tr></thead><tbody>`;
+        (tp.targets || []).forEach((t) => {
+          html += `<tr>
+            <td class="mono">${esc(t.target_pct)}% (${fmtUsd(t.target_gross_profit)})</td>
+            <td class="mono">${esc(t.raw_limit_per_share)}</td>
+            <td class="mono"><strong>${t.limit_price_per_share !== null ? `$${esc(t.limit_price_per_share)}` : '無法達成'}</strong></td>
+            <td class="mono">${t.total_close_cashflow !== null ? fmtUsd(t.total_close_cashflow, true) : '—'}</td>
+            <td class="mono ${pnlClass(t.est_net_pnl_at_limit)}">${t.est_net_pnl_at_limit !== null ? fmtUsd(t.est_net_pnl_at_limit, true) : '—'}</td>
+            <td>${esc(t.rounding_note)}</td>
+          </tr>`;
+        });
+        if (tp.custom_net_profit_target) {
+          const c = tp.custom_net_profit_target;
+          html += `<tr>
+            <td class="mono"><strong>自訂淨賺 ${fmtUsd(c.target_net_profit)}</strong></td>
+            <td class="mono">${esc(c.raw_limit_per_share)}</td>
+            <td class="mono"><strong>${c.limit_price_per_share !== null ? `$${esc(c.limit_price_per_share)}` : '無法達成'}</strong></td>
+            <td class="mono">${c.total_close_cashflow !== null ? fmtUsd(c.total_close_cashflow, true) : '—'}</td>
+            <td class="mono val-pos">${c.reachable ? fmtUsd(c.target_net_profit, true) : '—'}</td>
+            <td>${esc(c.note || '含開平費用扣減後')}</td>
+          </tr>`;
+        }
+        html += `</tbody></table></div><p class="muted-note" style="margin-top:6px;">${esc(tp.disclaimer)}</p>`;
+      }
+      html += `</div>`;
     }
-    html += `</div>`;
 
     // Greeks block if provided
     if (res.greeks) {
@@ -262,6 +623,9 @@ export async function runOrderCheck() {
       if (!g.available) {
         html += `<p class="muted-note">${esc(g.reason)}</p>`;
       } else {
+        if (g.extreme_iv_warning) {
+          html += `<div class="alert-item warn" style="margin:6px 0;">⚠️ ${esc(g.extreme_iv_warning)}</div>`;
+        }
         html += `<div class="kv-row"><span>持倉 Delta（保留方向） / 條件參考 |Delta|</span><span class="mono">${g.delta} ／ |${g.abs_delta}|</span></div>
           <div class="kv-row"><span>Gamma / Theta(日) / Vega(1%) / Rho</span><span class="mono">${g.gamma} / ${g.theta_daily} / ${g.vega_1pct} / ${g.rho_1pct}</span></div>
           <p class="muted-note">${esc(g.note)}</p>`;
@@ -277,11 +641,14 @@ export async function runOrderCheck() {
       pf.breakevens_gross || [],
     );
   } catch (err) {
+    if (seq !== ocReqSeq) return;
+    if (chartWrap) chartWrap.classList.add('hidden');
+    clearPayoffCanvas('計算錯誤');
     out.innerHTML = `<div class="alert-item danger">${esc(err.message)}</div>`;
   }
 }
 
-function initScreenshotRedactor() {
+function initScreenshotAndOcr() {
   const fileEl = document.getElementById('ssFile');
   const canvas = document.getElementById('ssCanvas');
   let loadedImg = null;
@@ -299,7 +666,11 @@ function initScreenshotRedactor() {
     const f = fileEl.files && fileEl.files[0];
     if (!f) return;
     const img = new Image();
-    img.onload = () => { loadedImg = img; drawBase(); showToast('已於本機載入截圖（絕不上傳），可按一鍵遮罩敏感資料'); };
+    img.onload = () => {
+      loadedImg = img;
+      drawBase();
+      showToast('已於本機載入截圖（絕不外傳第三方），可一鍵遮罩帳號並用下方 OCR 核對');
+    };
     img.src = URL.createObjectURL(f);
   });
 
@@ -314,4 +685,68 @@ function initScreenshotRedactor() {
   });
 
   document.getElementById('btnClearMask').addEventListener('click', drawBase);
+
+  document.getElementById('btnParseOcrLocal').addEventListener('click', async () => {
+    const raw = (document.getElementById('ssOcrText').value || '').trim();
+    if (!raw) return showToast('請先貼上截圖文字或 iPhone Live Text 複製文字', true);
+    try {
+      const res = await api('/api/ocr/parse-text', {
+        method: 'POST',
+        body: {
+          raw_text: raw,
+          broker_hint: document.getElementById('ssBroker').value,
+          is_after_hours: document.getElementById('ssAfterHours').checked,
+        },
+      });
+      const f = res.fields || {};
+      document.getElementById('ocrSym').value = f.symbol || '';
+      document.getElementById('ocrExp').value = f.expiry || '';
+      document.getElementById('ocrStrike').value = f.strike || '';
+      document.getElementById('ocrRight').value = f.right || '';
+      document.getElementById('ocrSide').value = f.side || '';
+      document.getElementById('ocrQty').value = f.quantity || '';
+      document.getElementById('ocrAvg').value = f.average_price || '';
+      document.getElementById('ocrBidAsk').value = (f.bid || f.ask) ? `${f.bid || '?'} / ${f.ask || '?'}` : '';
+      document.getElementById('ocrNetType').value = f.net_type || '';
+      document.getElementById('ocrMult').value = f.multiplier || '';
+      document.getElementById('ssQuoteBadge').textContent = res.quote_status_label;
+      document.getElementById('ssVerifyBox').classList.remove('hidden');
+      showToast('本機解析完成！未確認欄位已保持空白，請先於核對畫面確認');
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+
+  document.getElementById('btnApplyOcrToCheck').addEventListener('click', () => {
+    const sym = document.getElementById('ocrSym').value.trim().toUpperCase();
+    const exp = document.getElementById('ocrExp').value;
+    const strike = document.getElementById('ocrStrike').value;
+    const right = document.getElementById('ocrRight').value;
+    const side = document.getElementById('ocrSide').value;
+    const qty = document.getElementById('ocrQty').value;
+    const avg = document.getElementById('ocrAvg').value;
+    const nt = document.getElementById('ocrNetType').value;
+    const mult = document.getElementById('ocrMult').value;
+
+    if (!strike || !right || !side) {
+      return showToast('請先喺核對畫面補齊 Strike、Call/Put 同 Buy/Sell', true);
+    }
+    if (sym) document.getElementById('ocSymbol').value = sym;
+    if (nt) document.getElementById('ocNetType').value = nt;
+    if (avg) document.getElementById('ocPrice').value = avg;
+    if (qty) document.getElementById('ocSets').value = qty;
+    if (mult) document.getElementById('ocMult').value = mult;
+    ocLegs = [{
+      asset_class: 'OPTION',
+      right,
+      side,
+      strike,
+      expiry: exp || defaultExpiryNy,
+      ratio: '1',
+      multiplier: mult || '100',
+    }];
+    renderLegsEditor();
+    markDirtyAndSchedule(true);
+    showToast('已由 OCR 核對畫面填入模擬器，請核對安全結果');
+  });
 }

@@ -1,5 +1,7 @@
 import { api, closeModal, downloadTextFile, esc, fmtUsd, openModal, pnlClass, showToast } from './api.js';
-import { initOrderCheck, loadStrategyIntoOrderCheck } from './order_check.js';
+import { getDefaultExpiryNy, initOrderCheck, loadStrategyIntoOrderCheck } from './order_check.js';
+
+const LOCAL_AUTOSAVE_KEY = 'wb_local_autosave_v2_1';
 
 const DEMO_T01_T03_CSV = `account,execution_id,trade_id,time_iso,symbol,expiry,structure,action,net_type,price,sets,multiplier,total_fees_usd
 DEMO,E1,TR1,2026-10-05T10:10:00-04:00,TEST,2026-11-20,SHORT_100P_LONG_95P,OPEN,CREDIT,1.00,2,100,2.00
@@ -14,24 +16,80 @@ const state = {
   dashboard: null,
   strategies: [],
   ruleCards: [],
+  health: null,
+  security: null,
 };
 
 async function bootstrap() {
+  initDefaultUiPreferences();
   bindNavigation();
   bindGlobalControls();
   bindCapitalForms();
   bindImportExport();
 
   await refreshHealth();
+  await loadSecurityStatus();
   await loadStrategiesAndRules();
   await loadAccounts();
   await refreshAllViews();
+  await checkLocalAutosaveRecovery();
+}
+
+function initDefaultUiPreferences() {
+  // Default Simple Mode ON (user can toggle anytime)
+  const savedSimple = localStorage.getItem('wb_simple_mode');
+  const isSimple = savedSimple === null ? true : savedSimple === 'on';
+  document.body.classList.toggle('simple-mode', isSimple);
+  const btnS = document.getElementById('btnToggleSimple');
+  if (btnS) {
+    btnS.classList.toggle('active', isSimple);
+    btnS.textContent = `簡易模式：${isSimple ? '開' : '關'}`;
+  }
 }
 
 function bindNavigation() {
   document.querySelectorAll('.nav-tab').forEach((btn) => {
     btn.addEventListener('click', () => switchTab(btn.dataset.tab));
   });
+
+  // Homepage 4 Priority Action Cards
+  document.getElementById('qaNewTrade')?.addEventListener('click', () => {
+    switchTab('ordercheck');
+    document.getElementById('ocIntent')?.focus();
+  });
+  document.getElementById('qaManagePos')?.addEventListener('click', () => {
+    switchTab('dashboard');
+    document.getElementById('positionsSection')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  });
+  document.getElementById('qaTakeProfit')?.addEventListener('click', () => {
+    switchTab('ordercheck');
+    document.getElementById('tpCalculatorBox')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  });
+  document.getElementById('qaPickStrategy')?.addEventListener('click', () => switchTab('strategies'));
+
+  // iPhone Fixed Bottom Navigation (首頁｜持倉｜模擬｜止賺｜更多)
+  document.querySelectorAll('.mbn-item').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const target = btn.dataset.mbn;
+      document.querySelectorAll('.mbn-item').forEach((b) => b.classList.toggle('active', b === btn));
+      if (target === 'dashboard') {
+        switchTab('dashboard');
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      } else if (target === 'positions') {
+        switchTab('dashboard');
+        document.getElementById('positionsSection')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      } else if (target === 'ordercheck') {
+        switchTab('ordercheck');
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      } else if (target === 'takeprofit') {
+        switchTab('ordercheck');
+        document.getElementById('tpCalculatorBox')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      } else if (target === 'more') {
+        openMoreMenuModal();
+      }
+    });
+  });
+
   document.getElementById('modalClose').addEventListener('click', closeModal);
   document.getElementById('modalBackdrop').addEventListener('click', (e) => {
     if (e.target.id === 'modalBackdrop') closeModal();
@@ -41,6 +99,7 @@ function bindNavigation() {
 
   document.getElementById('btnToggleSimple').addEventListener('click', (e) => {
     const on = document.body.classList.toggle('simple-mode');
+    localStorage.setItem('wb_simple_mode', on ? 'on' : 'off');
     e.target.classList.toggle('active', on);
     e.target.textContent = `簡易模式：${on ? '開' : '關'}`;
   });
@@ -51,11 +110,38 @@ function bindNavigation() {
   });
 }
 
+function openMoreMenuModal() {
+  openModal('更多功能（V2.1）', `
+    <div style="display:flex;flex-direction:column;gap:10px;">
+      <button type="button" class="btn btn-secondary" data-go-tab="strategies">📚 策略選擇庫（S01–S14 &amp; 課堂規則）</button>
+      <button type="button" class="btn btn-secondary" data-go-tab="capital">💰 資金池與倉位試算機</button>
+      <button type="button" class="btn btn-secondary" data-go-tab="calendar">📅 月曆、月結表與雙層覆盤</button>
+      <button type="button" class="btn btn-secondary" data-go-tab="importexport">🔒 匯入、對帳、資料安全與 JSON 備份</button>
+    </div>
+  `);
+  document.querySelectorAll('[data-go-tab]').forEach((b) => {
+    b.addEventListener('click', () => {
+      closeModal();
+      switchTab(b.dataset.goTab);
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    });
+  });
+}
+
 function switchTab(tabId) {
   document.querySelectorAll('.nav-tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === tabId));
   document.querySelectorAll('.tab-panel').forEach((p) => p.classList.toggle('active', p.id === `tab-${tabId}`));
+  if (tabId === 'dashboard' || tabId === 'ordercheck') {
+    document.querySelectorAll('.mbn-item').forEach((b) => {
+      if (b.dataset.mbn === tabId) b.classList.add('active');
+      else if (b.dataset.mbn !== 'positions' && b.dataset.mbn !== 'takeprofit') b.classList.remove('active');
+    });
+  }
   if (tabId === 'calendar') refreshCalendarAndReview();
-  if (tabId === 'importexport') refreshImportBatches();
+  if (tabId === 'importexport') {
+    refreshImportBatches();
+    loadSecurityStatus();
+  }
   if (tabId === 'strategies') loadStrategiesAndRules();
 }
 
@@ -90,8 +176,81 @@ function bindGlobalControls() {
 
 async function refreshHealth() {
   const h = await api('/api/health');
+  state.health = h;
   document.getElementById('clockBar').textContent =
-    `紐約時間：${h.times.ny} ｜ Las Vegas：${h.times.las_vegas} ｜ 離線可用（無需付費 API）`;
+    `紐約時間：${h.times.ny} ｜ Las Vegas：${h.times.las_vegas} ｜ V${h.version || '2.1.0'}（多用戶空間隔離｜無自動下單）`;
+}
+
+async function loadSecurityStatus() {
+  try {
+    const sec = await api('/api/security/status');
+    state.security = sec;
+    const badge = document.getElementById('secModeBadge');
+    const body = document.getElementById('securityStatusBody');
+    if (badge) {
+      badge.textContent = sec.isolation_mode === 'MULTI_USER_WORKSPACE' ? '多用戶獨立空間已啟用 ✓' : '本機單人＋支援多空間隔離 ✓';
+    }
+    if (body) {
+      body.innerHTML = `
+        <div class="kv-row"><span>版本 / 工作空間代碼</span><span class="mono">V${esc(sec.version)} ｜ ${esc(sec.workspace_id_masked)}</span></div>
+        <div class="kv-row"><span>不同使用者／朋友開啟網址資料隔離</span><strong class="val-pos">完全隔離（每瀏覽器獨立 SQLite 檔案，朋友看不到你的交易）</strong></div>
+        <div class="kv-row"><span>Demo / Paper / Live 帳戶分離</span><strong class="val-pos">完全獨立（實盤與模擬盤預設空白，絕不混帳）</strong></div>
+        <div class="kv-row"><span>API Key / Token 暴露與自動落單</span><strong class="val-pos">零第三方金鑰暴露｜絕不連接券商自動下單</strong></div>
+        <div class="kv-row"><span>資料庫 / LocalStorage / IndexedDB 用途</span><span>${esc(sec.storage_architecture.database)}；LocalStorage 僅作介面偏好及本機自動備份快照；IndexedDB 未使用</span></div>
+        <div class="alert-item ${sec.render_ephemeral_filesystem ? 'warn' : ''}" style="margin-top:6px;">
+          <strong>Render 重啟／重新部署說明：</strong>${esc(sec.storage_architecture.render_restart_impact)}
+        </div>
+      `;
+    }
+  } catch (_) {
+    // Non-fatal
+  }
+}
+
+async function saveLocalAutosaveSnapshot() {
+  try {
+    const snap = await api('/api/export/json');
+    localStorage.setItem(LOCAL_AUTOSAVE_KEY, JSON.stringify({
+      saved_at: new Date().toISOString(),
+      trade_count: (snap.tables?.trades || []).length,
+      snapshot: snap,
+    }));
+  } catch (_) {
+    // Ignore storage quota issues
+  }
+}
+
+async function checkLocalAutosaveRecovery() {
+  try {
+    const raw = localStorage.getItem(LOCAL_AUTOSAVE_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    const snap = parsed?.snapshot;
+    if (!snap || !snap.tables) return;
+    const curSnap = await api('/api/export/json');
+    const curTrades = (curSnap.tables?.trades || []).length;
+    const savedTrades = (snap.tables?.trades || []).length;
+    if (savedTrades > curTrades) {
+      const banner = document.getElementById('autosaveRecoveryBanner');
+      if (banner) banner.classList.remove('hidden');
+      document.getElementById('btnOneClickRestoreLocal')?.addEventListener('click', async () => {
+        try {
+          await api('/api/restore/json/commit', { method: 'POST', body: snap });
+          banner.classList.add('hidden');
+          showToast('已從本機瀏覽器自動備份快照一鍵還原全部交易記錄！');
+          await loadAccounts();
+          await refreshAllViews();
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      }, { once: true });
+      document.getElementById('btnDismissLocalRestore')?.addEventListener('click', () => {
+        banner.classList.add('hidden');
+      }, { once: true });
+    }
+  } catch (_) {
+    // Ignore malformed localStorage
+  }
 }
 
 async function loadAccounts() {
@@ -308,12 +467,13 @@ function openNewTradeModal(prefill = null) {
     ? prefill.legs.filter((l) => l.asset_class !== 'STOCK').map((l) => `${l.side === 'SELL' ? 'SHORT' : 'LONG'}_${l.strike}${l.right[0]}`).join('_')
     : 'SHORT_100P_LONG_95P';
 
+  const defaultExp = (prefill && prefill.legs && prefill.legs.find((l) => l.expiry)?.expiry) || getDefaultExpiryNy();
   openModal('記一筆交易（真實／模擬成交入帳）', `
     <form id="frmOpenTrade" class="form-grid">
       <label><span>資金池</span><select name="pool_id">${pOpts}</select></label>
       <label><span>標的 Symbol</span><input name="symbol" value="${esc(sym)}" required /></label>
       <label><span>結構代碼（例 SHORT_100P_LONG_95P）</span><input name="structure" value="${esc(defaultStruct)}" required /></label>
-      <label><span>到期日 Expiry</span><input name="expiry" type="date" value="2026-11-20" required /></label>
+      <label><span>到期日 Expiry（預設未來紐約合約日）</span><input name="expiry" type="date" value="${esc(defaultExp)}" required /></label>
       <label><span>開倉收付方向</span>
         <select name="net_type">
           <option value="CREDIT" ${nt === 'CREDIT' ? 'selected' : ''}>收錢 CREDIT</option>
@@ -355,6 +515,7 @@ function openNewTradeModal(prefill = null) {
       closeModal();
       showToast(`已入帳 ${res.trade_id}｜開倉淨現金流 ${fmtUsd(res.net_cashflow, true)}`);
       await refreshAllViews();
+      await saveLocalAutosaveSnapshot();
     } catch (err) {
       showToast(err.message, true);
     }
@@ -421,6 +582,7 @@ function openCloseModal(tradeId) {
       closeModal();
       showToast(`已確認平倉！今次淨盈虧 ${fmtUsd(res.this_close_net_pnl, true)}，尚餘 ${res.remaining_sets_after} 組`);
       await refreshAllViews();
+      await saveLocalAutosaveSnapshot();
     } catch (err) {
       showToast(err.message, true);
     }
@@ -767,7 +929,7 @@ async function loadStrategiesAndRules() {
 
   if (!window._ocInited) {
     window._ocInited = true;
-    initOrderCheck(state.strategies, (prefill) => openNewTradeModal(prefill));
+    initOrderCheck(state.strategies, (prefill) => openNewTradeModal(prefill), state.health);
   }
 
   document.getElementById('strategyCoverageList').innerHTML = data.strategies.map((s) => `

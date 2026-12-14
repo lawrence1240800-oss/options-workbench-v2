@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <title>Lawrence 期權策略工作台 V2.1</title>
+  <title>Lawrence 期權策略工作台 V2.2</title>
   <link rel="manifest" href="/static/manifest.webmanifest" />
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
@@ -11,7 +11,7 @@
   <div class="app-shell">
     <!-- Top Safety & Mode Ribbon -->
     <div class="safety-ribbon">
-      <span>🛡️ <strong>Options Workbench V2.1</strong>｜僅供個人記錄、研究與模擬，絕不自動落真倉、不連券商下單｜多用戶獨立空間隔離</span>
+      <span>🛡️ <strong>Options Workbench V2.2</strong>｜僅供個人記錄、研究與模擬，絕不自動落真倉、不連券商下單｜多用戶獨立空間隔離</span>
       <div class="ribbon-toggles">
         <button id="btnToggleSimple" class="pill-btn active" type="button">簡易模式：開</button>
         <button id="btnToggleTeach" class="pill-btn active" type="button">教學提示：開</button>
@@ -22,7 +22,7 @@
     <header class="top-header">
       <div class="brand-row">
         <div>
-          <h1 class="brand-title">Lawrence 期權策略工作台 <span class="badge-v2">V2.1</span></h1>
+          <h1 class="brand-title">Lawrence 期權策略工作台 <span class="badge-v2">V2.2</span></h1>
           <div id="clockBar" class="clock-bar">載入時區時間（紐約 ET / Las Vegas PT）…</div>
         </div>
         <div class="header-actions">
@@ -191,7 +191,7 @@
 
     <!-- TAB 2: PRE-TRADE SAFETY CHECK, SIMULATOR & TAKE-PROFIT CALCULATOR -->
     <main id="tab-ordercheck" class="tab-panel">
-      <div class="sim-banner">🧪 <strong>落單前安全核對 &amp; 止賺計算機（V2.1）</strong>｜任何輸入改動即刻清除舊結果重新計算；策略與收付矛盾立即停算警示，絕不暗改你的輸入方向。</div>
+      <div class="sim-banner">🧪 <strong>落單前安全核對 &amp; 止賺計算機（V2.2）</strong>｜嚴格分開「組合模擬股數」與「戶口已核實總股數」（絕不相加）、遵守 XSP 現金結算規格，任何輸入改動即刻清除舊結果重新計算。</div>
       <div class="split-layout">
         <!-- Left: Input Card -->
         <section class="card">
@@ -223,6 +223,8 @@
                   <option value="IRON_BUTTERFLY">Iron Butterfly（鐵蝶式）</option>
                   <option value="S02">Cash-Secured Put（現金擔保接貨）</option>
                   <option value="L7_COVERED_CALL">Covered Call（備兌認購）</option>
+                  <option value="MC_FULL_MEAL">麥記全餐（持股備兌 Call＋可選現金擔保 Put）</option>
+                  <option value="PERSONAL_MC_2_1">個人 2:1 雙賣（2 Short Put + 1 Short Call）</option>
                   <option value="UNDECIDED">未決定／自訂組合核對</option>
                 </optgroup>
               </select>
@@ -339,7 +341,8 @@
           <div class="btn-row">
             <button id="btnRunOrderCheck" class="btn btn-primary" type="button">即時核對與計算</button>
             <button id="btnPresetBug01" class="btn btn-secondary" type="button">重現測試（方向與收付衝突）</button>
-            <button id="btnPresetT10" class="btn btn-secondary" type="button">麥記全餐 2:1</button>
+            <button id="btnPresetMcMeal" class="btn btn-secondary" type="button">麥記全餐（200股+1 Call）</button>
+            <button id="btnPresetT10" class="btn btn-secondary" type="button">個人 2:1 雙賣</button>
             <button id="btnSendToTrade" class="btn btn-outline" type="button">以此組合記一筆交易</button>
           </div>
           <div class="mobile-result-jump">
@@ -351,12 +354,16 @@
             <summary>進階設定：擔保現金／持股、AM/PM 結算與正股參考價（預設收起）</summary>
             <div class="form-grid compact-grid">
               <label>
-                <span class="label-head"><span>已核實接貨現金（核對 CSP）</span><button type="button" class="help-q" data-help="verified_cash">?</button></span>
+                <span class="label-head"><span>已核實接貨現金（總額，核對 CSP／麥記 Put）</span><button type="button" class="help-q" data-help="verified_cash">?</button></span>
                 <input id="ocVerifiedCash" type="number" step="100" placeholder="未填＝擔保未確認" />
               </label>
               <label>
-                <span class="label-head"><span>已核實可交持股數（核對 Covered Call）</span><button type="button" class="help-q" data-help="verified_shares">?</button></span>
-                <input id="ocVerifiedShares" type="number" step="100" placeholder="例如 100 股" />
+                <span class="label-head"><span>戶口同標的已核實可交總股數（不跟組數翻倍、不與正股腿相加）</span><button type="button" class="help-q" data-help="verified_shares">?</button></span>
+                <input id="ocVerifiedShares" type="number" step="100" placeholder="整個戶口可用總股數，如 100" />
+              </label>
+              <label>
+                <span>希望保留股數底線（選填，如 100 股）</span>
+                <input id="ocReserveFloor" type="number" step="100" min="0" placeholder="選填，核對 Call 被指派後剩餘股數" />
               </label>
               <label>
                 <span class="label-head"><span>結算時段（AM / PM Settlement）</span><button type="button" class="help-q" data-help="settlement">?</button></span>
@@ -566,7 +573,7 @@
     <main id="tab-strategies" class="tab-panel">
       <section class="card">
         <div class="card-head">
-          <h3>策略選擇庫（S01–S14 導師主表＋Iron Butterfly／Short Strangle／麥記全餐）</h3>
+          <h3>策略選擇庫（S01–S14 導師主表＋麥記全餐／個人 2:1 雙賣／Iron Butterfly）</h3>
         </div>
         <div id="strategyCoverageList" class="coverage-grid"></div>
       </section>

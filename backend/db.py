@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import sqlite3
 from datetime import datetime, timezone
@@ -9,8 +10,20 @@ from typing import Optional
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DB_PATH = PROJECT_ROOT / "data" / "workbench.db"
+WORKSPACES_DIR = PROJECT_ROOT / "data" / "workspaces"
 BACKUP_DIR = PROJECT_ROOT / "backups"
-SCHEMA_VERSION = "2.0.0"
+SCHEMA_VERSION = "2.1.0"
+WORKSPACE_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{8,64}$")
+
+
+def resolve_workspace_db_path(workspace_id: Optional[str] = None) -> Path:
+    """Resolve an isolated SQLite DB path for a validated workspace_id, or default local DB."""
+    if not workspace_id:
+        return Path(os.environ.get("WORKBENCH_DB_PATH", str(DEFAULT_DB_PATH)))
+    if not WORKSPACE_ID_RE.match(workspace_id):
+        raise ValueError("Invalid workspace_id format")
+    WORKSPACES_DIR.mkdir(parents=True, exist_ok=True)
+    return WORKSPACES_DIR / f"{workspace_id}.db"
 
 SCHEMA_SQL = """
 PRAGMA foreign_keys = ON;

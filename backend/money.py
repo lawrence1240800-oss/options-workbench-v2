@@ -146,6 +146,44 @@ def current_ny_date() -> str:
     return now_utc().astimezone(TZ_NY).strftime("%Y-%m-%d")
 
 
+def _third_friday_of_month(year: int, month: int) -> date:
+    first_day = date(year, month, 1)
+    # Friday is weekday() == 4
+    offset = (4 - first_day.weekday()) % 7
+    first_friday = first_day + timedelta(days=offset)
+    return first_friday + timedelta(days=14)
+
+
+def default_future_expiry_ny(min_days: int = 32, ref_date_ny: Optional[str] = None) -> str:
+    """Return the next standard 3rd-Friday monthly option expiry at least min_days after NY today."""
+    base = date.fromisoformat(ref_date_ny) if ref_date_ny else date.fromisoformat(current_ny_date())
+    cutoff = base + timedelta(days=min_days)
+    y, m = cutoff.year, cutoff.month
+    for _ in range(24):
+        tf = _third_friday_of_month(y, m)
+        if tf >= cutoff:
+            return tf.isoformat()
+        m += 1
+        if m > 12:
+            m = 1
+            y += 1
+    return (base + timedelta(days=min_days)).isoformat()
+
+
+def default_far_expiry_ny(min_days: int = 380, ref_date_ny: Optional[str] = None) -> str:
+    """Return a far-dated LEAPS 3rd-Friday expiry at least min_days after NY today."""
+    return default_future_expiry_ny(min_days=min_days, ref_date_ny=ref_date_ny)
+
+
+def is_ny_regular_market_hours() -> bool:
+    """Return True if current America/New_York time is Mon-Fri 09:30-16:00 ET."""
+    dt_ny = now_utc().astimezone(TZ_NY)
+    if dt_ny.weekday() >= 5:
+        return False
+    mins = dt_ny.hour * 60 + dt_ny.minute
+    return (9 * 60 + 30) <= mins <= (16 * 60)
+
+
 def sanitize_csv_cell(val: Any) -> str:
     """Prevent spreadsheet formula injection (=, +, -, @, tab, CR) on export."""
     if val is None:

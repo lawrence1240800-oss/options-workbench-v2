@@ -300,6 +300,59 @@ EXTRA_TEMPLATES: List[Dict[str, Any]] = [
             {"asset_class": "OPTION", "right": "CALL", "side": "SELL", "open_action": "STO", "strike": "100", "ratio": "1", "multiplier": "100", "expiry_role": "NEAR"},
         ],
     },
+    {
+        "id": "IRON_BUTTERFLY",
+        "excel_cell": "額外補充（中性收租）",
+        "name_zh": "Iron Butterfly 鐵蝶式組合",
+        "name_en": "Iron Butterfly",
+        "category": "橫行／中性｜精準定點收租",
+        "cashflow_type": "CREDIT",
+        "iv_hint": "IV 高適用",
+        "risk_summary": "買低 Put、賣中間 Put、賣同價中間 Call、買高 Call；淨收只計一次，按較闊翼計算最大虧損 (W−C)×N",
+        "reserve_rule": "較闊一邊闊度 × 乘數 × 剩餘組數",
+        "test_ids": ["V2.1-REC"],
+        "is_tutor_grid": False,
+        "default_legs": [
+            {"asset_class": "OPTION", "right": "PUT", "side": "BUY", "open_action": "BTO", "strike": "95", "ratio": "1", "multiplier": "100"},
+            {"asset_class": "OPTION", "right": "PUT", "side": "SELL", "open_action": "STO", "strike": "100", "ratio": "1", "multiplier": "100"},
+            {"asset_class": "OPTION", "right": "CALL", "side": "SELL", "open_action": "STO", "strike": "100", "ratio": "1", "multiplier": "100"},
+            {"asset_class": "OPTION", "right": "CALL", "side": "BUY", "open_action": "BTO", "strike": "105", "ratio": "1", "multiplier": "100"},
+        ],
+    },
+    {
+        "id": "SHORT_STRANGLE",
+        "excel_cell": "額外補充（無保護雙賣）",
+        "name_zh": "Short Strangle 賣出勒式組合",
+        "name_en": "Short Strangle",
+        "category": "橫行／中性｜無封頂風險",
+        "cashflow_type": "CREDIT",
+        "iv_hint": "IV 高適用（須核對保證金）",
+        "risk_summary": "賣出低行使價 Put 及高行使價 Call；上行虧損理論無上限，下行須核對 Put 接貨資金",
+        "reserve_rule": "裸賣 Call 上行無限風險＋Put 接貨額獨立列示，須核對券商保證金",
+        "test_ids": ["V2.1-REC"],
+        "is_tutor_grid": False,
+        "default_legs": [
+            {"asset_class": "OPTION", "right": "PUT", "side": "SELL", "open_action": "STO", "strike": "95", "ratio": "1", "multiplier": "100"},
+            {"asset_class": "OPTION", "right": "CALL", "side": "SELL", "open_action": "STO", "strike": "105", "ratio": "1", "multiplier": "100"},
+        ],
+    },
+    {
+        "id": "PUT_DIAGONAL",
+        "excel_cell": "額外補充（跨期對角）",
+        "name_zh": "Put Diagonal 對角看跌價差",
+        "name_en": "Put Diagonal Spread",
+        "category": "跨期對角｜看跌／區間",
+        "cashflow_type": "DEBIT",
+        "iv_hint": "遠近月不同到期日與行使價",
+        "risk_summary": "買遠期 Put、賣較近期不同行使價 Put；不可硬套同到期日損益公式",
+        "reserve_rule": "跨期組合：列遠期成本與短腿風險缺口",
+        "test_ids": ["V2.1-REC"],
+        "is_tutor_grid": False,
+        "default_legs": [
+            {"asset_class": "OPTION", "right": "PUT", "side": "BUY", "open_action": "BTO", "strike": "110", "ratio": "1", "multiplier": "100", "expiry_role": "FAR"},
+            {"asset_class": "OPTION", "right": "PUT", "side": "SELL", "open_action": "STO", "strike": "95", "ratio": "1", "multiplier": "100", "expiry_role": "NEAR"},
+        ],
+    },
 ]
 
 STRATEGY_BY_ID: Dict[str, Dict[str, Any]] = {s["id"]: s for s in STRATEGY_CATALOG + EXTRA_TEMPLATES}
@@ -436,6 +489,8 @@ DEFAULT_RULE_CARDS: List[Dict[str, Any]] = [
 ]
 
 CASH_EUROPEAN_SYMBOLS = {"XSP", "SPX", "SPXW", "NDX", "RUT", "VIX"}
+AM_SETTLED_SYMBOLS = {"SPX", "NDX", "RUT", "VIX"}
+PM_SETTLED_INDEX_SYMBOLS = {"XSP", "SPXW"}
 LEVERAGED_2X_ETFS = {"QLD", "SSO", "USD", "TQQQ", "SOXL", "UPRO", "NVDL", "TSLL"}
 
 LEG_TOKEN_RE = re.compile(r"^(SHORT|LONG|BUY|SELL)_(\d+(?:\.\d+)?)(P|C)$", re.IGNORECASE)
@@ -448,6 +503,23 @@ def infer_settlement_style(symbol: str, explicit: Optional[str] = None) -> str:
     if sym in CASH_EUROPEAN_SYMBOLS:
         return "CASH_EUROPEAN"
     return "PHYSICAL"
+
+
+def infer_settlement_session(symbol: str, explicit: Optional[str] = None) -> str:
+    """Distinguish AM Settlement vs PM Settlement vs UNKNOWN.
+    Never assumes all options stop trading at the same time.
+    """
+    if explicit and explicit.upper() in ("AM", "PM", "UNKNOWN"):
+        return explicit.upper()
+    sym = (symbol or "").upper().strip()
+    if sym in AM_SETTLED_SYMBOLS:
+        return "AM"
+    if sym in PM_SETTLED_INDEX_SYMBOLS:
+        return "PM"
+    # Standard US equity / ETF options settle PM, but unknown/unlisted symbols require manual check
+    if sym in {"SPY", "QQQ", "IWM", "DIA", "TQQQ", "NVDA", "AAPL", "MSFT", "AMZN", "META", "GOOGL", "TSLA", "TEST"}:
+        return "PM"
+    return "UNKNOWN"
 
 
 def parse_structure_code(structure: str, symbol: str, expiry: Optional[str], multiplier: Decimal = Decimal("100")) -> List[Dict[str, Any]]:
@@ -537,18 +609,26 @@ def recognize_strategy(
     verified_stock_shares: Optional[Decimal] = None,
     sets: Decimal = Decimal("1"),
     dte: Optional[int] = None,
+    settlement_session: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Independently recognize actual option/stock structure from legs.
+    """Unified Strategy Recognition Engine.
+    Independently recognizes actual option/stock structure from legs.
     Never modifies actual legs based on user intent.
+    Checks: symbol, expiry, strike order, ratio, multiplier, Long/Short, Call/Put, Opening/Closing.
     """
     warnings: List[str] = []
     if not legs:
         return {
             "strategy_code": "CUSTOM",
-            "strategy_name": "未輸入合約腿",
+            "strategy_name": "自訂組合／待核對",
+            "strategy_name_en": "Custom / Unverified",
             "cashflow_hint": "UNKNOWN",
             "has_unbounded_risk": False,
             "is_standard_combo": False,
+            "settlement_style": "PHYSICAL",
+            "settlement_session": "UNKNOWN",
+            "has_closing_legs": False,
+            "mixed_open_close": False,
             "warnings": ["尚未輸入任何合約腿"],
             "coverage": {},
         }
@@ -556,10 +636,18 @@ def recognize_strategy(
     opt_legs = [l for l in legs if l.get("asset_class", "OPTION") == "OPTION"]
     stk_legs = [l for l in legs if l.get("asset_class") == "STOCK" or l.get("right") == "STOCK"]
 
+    # Check opening vs closing actions
+    open_actions = {str(l.get("open_action", "")).upper() for l in opt_legs if l.get("open_action")}
+    has_closing_legs = any(a in ("BTC", "STC") for a in open_actions)
+    has_opening_legs = any(a in ("BTO", "STO") for a in open_actions)
+    mixed_open_close = has_closing_legs and has_opening_legs
+    if mixed_open_close:
+        warnings.append("偵測到同時混有開倉（BTO/STO）及平倉（BTC/STC）動作，請核對每腿開平方向。")
+
     # Check non-standard contracts or mixed symbols/multipliers
     symbols = {str(l.get("symbol", "")).upper() for l in legs if l.get("symbol")}
     non_standard = any(l.get("is_standard") is False for l in opt_legs)
-    multipliers = {d(l.get("multiplier", 100)) for l in opt_legs}
+    multipliers = {d(l.get("multiplier", 100), Decimal("100")) for l in opt_legs}
     expiries = {l.get("expiry") for l in opt_legs if l.get("expiry")}
     settlements = {infer_settlement_style(str(l.get("symbol", "")), l.get("settlement_style")) for l in opt_legs}
 
@@ -569,13 +657,17 @@ def recognize_strategy(
         warnings.append("包含非標準／調整合約，須以券商實際規格與保證金為準，阻止普通價差推算。")
     if len(multipliers) > 1:
         warnings.append("各腿合約乘數不一致，不可當作標準等量組合。")
+    if any(m <= ZERO for m in multipliers):
+        warnings.append("合約乘數無效（須大於 0），請立即核對。")
     if len(settlements) > 1:
         warnings.append("各腿交割方式不一致，請核對合約規格。")
 
     primary_symbol = next(iter(symbols), "")
     settlement_style = next(iter(settlements), infer_settlement_style(primary_symbol))
+    sess = infer_settlement_session(primary_symbol, settlement_session)
     if settlement_style == "CASH_EUROPEAN":
-        warnings.append(f"{primary_symbol or '指數期權'} 屬歐式現金結算（無提前指派，到期以現金結算，不會新增正股持倉）。")
+        sess_note = "AM 早上開市結算（通常於前一日收市停交易）" if sess == "AM" else ("PM 收市結算（留意 16:00/16:15 ET 截單差異）" if sess == "PM" else "結算時段（AM/PM）未確認，請人工核對券商規格")
+        warnings.append(f"{primary_symbol or '指數期權'} 屬歐式現金結算（無提前指派，到期以現金結算，不會新增正股持倉；{sess_note}）。")
     elif opt_legs:
         warnings.append(f"{primary_symbol or '美股／ETF'} 屬美式實物交收（留意提前指派、除息、到期夾腿、最後交易時間及 AM/PM 結算）。")
 
@@ -585,19 +677,19 @@ def recognize_strategy(
 
     # Stock coverage calculation (existing verified shares + stock legs inside combo)
     combo_stock_shares = sum(
-        (d(l.get("ratio", 1)) * d(l.get("multiplier", 1)) * (Decimal("1") if l.get("side") == "BUY" else Decimal("-1")) * sets)
+        (d(l.get("ratio", 1), ZERO) * d(l.get("multiplier", 1), Decimal("1")) * (Decimal("1") if l.get("side") == "BUY" else Decimal("-1")) * sets)
         for l in stk_legs
     )
     total_available_shares = (verified_stock_shares or ZERO) + max(ZERO, combo_stock_shares)
 
     # Check Short Call coverage independently (never treat cash or future Put assignment as Call coverage!)
     short_call_shares_needed = sum(
-        (d(l.get("ratio", 1)) * d(l.get("multiplier", 100)) * sets)
+        (d(l.get("ratio", 1), ZERO) * d(l.get("multiplier", 100), Decimal("100")) * sets)
         for l in opt_legs
         if l.get("right") == "CALL" and l.get("side") == "SELL"
     )
     long_call_shares_same_or_later = sum(
-        (d(l.get("ratio", 1)) * d(l.get("multiplier", 100)) * sets)
+        (d(l.get("ratio", 1), ZERO) * d(l.get("multiplier", 100), Decimal("100")) * sets)
         for l in opt_legs
         if l.get("right") == "CALL" and l.get("side") == "BUY"
     )
@@ -608,12 +700,12 @@ def recognize_strategy(
 
     # Check Short Put assignment obligation independently
     short_put_assignment_cash = sum(
-        (d(l.get("strike", 0)) * d(l.get("ratio", 1)) * d(l.get("multiplier", 100)) * sets)
+        (d(l.get("strike", 0), ZERO) * d(l.get("ratio", 1), ZERO) * d(l.get("multiplier", 100), Decimal("100")) * sets)
         for l in opt_legs
         if l.get("right") == "PUT" and l.get("side") == "SELL"
     )
     short_put_shares = sum(
-        (d(l.get("ratio", 1)) * d(l.get("multiplier", 100)) * sets)
+        (d(l.get("ratio", 1), ZERO) * d(l.get("multiplier", 100), Decimal("100")) * sets)
         for l in opt_legs
         if l.get("right") == "PUT" and l.get("side") == "SELL"
     )
@@ -635,7 +727,37 @@ def recognize_strategy(
             f"裸賣 Call 警示：欠缺 {int(net_naked_call_shares)} 股可交正股（或對應保護性長 Call），上行虧損理論無上限，必須核對券商保證金！"
         )
 
-    # Check Personal 2:1 Template (2 Short Put + 1 Short Call, same strike/expiry)
+    def _result(
+        code: str,
+        name: str,
+        name_en: str,
+        cashflow_hint: str,
+        is_standard_combo: bool,
+        is_multi_expiry: bool = False,
+        unbounded: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        return {
+            "strategy_code": code,
+            "strategy_name": name,
+            "strategy_name_en": name_en,
+            "cashflow_hint": cashflow_hint,
+            "has_unbounded_risk": has_unbounded_risk if unbounded is None else unbounded,
+            "is_standard_combo": is_standard_combo,
+            "is_multi_expiry": is_multi_expiry,
+            "settlement_style": settlement_style,
+            "settlement_session": sess,
+            "has_closing_legs": has_closing_legs,
+            "mixed_open_close": mixed_open_close,
+            "warnings": warnings,
+            "coverage": coverage,
+        }
+
+    # If mixed symbols or invalid/mixed multipliers or mixed open/close -> do NOT force a standard strategy
+    if len(symbols) > 1 or len(multipliers) > 1 or any(m <= ZERO for m in multipliers) or mixed_open_close:
+        warnings.append("未能確認標準組合（請核對標的、乘數與開平方向），標示為「自訂組合／待核對」。")
+        return _result("CUSTOM", "自訂組合／待核對", "Custom / Unverified", "UNKNOWN", False, is_multi_expiry=len(expiries) > 1)
+
+    # Check Personal 2:1 Template (麥記全餐: 2 Short Put + 1 Short Call, same expiry)
     if (
         len(opt_legs) == 2
         and len(stk_legs) == 0
@@ -652,16 +774,7 @@ def recognize_strategy(
                     f"個人 2:1 範本（未核實為導師統一定義）：Put 接貨責任為 {int(short_put_shares)} 股（需現金 ${q2(short_put_assignment_cash)}）；"
                     "Short Call 交貨責任獨立核對，不可假設將來 Put 接貨等於現時有股票覆蓋。"
                 )
-                return {
-                    "strategy_code": "PERSONAL_MC_2_1",
-                    "strategy_name": "麥記全餐（個人 2:1 範本）",
-                    "cashflow_hint": "CREDIT",
-                    "has_unbounded_risk": has_unbounded_risk,
-                    "is_standard_combo": False,
-                    "settlement_style": settlement_style,
-                    "warnings": warnings,
-                    "coverage": coverage,
-                }
+                return _result("PERSONAL_MC_2_1", "麥記全餐（個人 2:1 範本）", "Personal 2:1 Combo", "CREDIT", False)
 
     # Check Stock + Options strategies (S12 Protective Put, S13 Collar, L7 Covered Call)
     if len(stk_legs) == 1 and stk_legs[0].get("side") == "BUY" and not non_standard:
@@ -674,132 +787,55 @@ def recognize_strategy(
                 coverage["unprotected_shares"] = str(unprotected)
                 if unprotected > ZERO:
                     warnings.append(f"有 {int(unprotected)} 股未受 Put 保護。")
-                return {
-                    "strategy_code": "S12",
-                    "strategy_name": "Protective Put 保護性認沽",
-                    "cashflow_hint": "DEBIT",
-                    "has_unbounded_risk": False,
-                    "is_standard_combo": True,
-                    "settlement_style": settlement_style,
-                    "warnings": warnings,
-                    "coverage": coverage,
-                }
+                return _result("S12", "Protective Put 保護性認沽", "Protective Put", "DEBIT", True, unbounded=False)
             if leg.get("right") == "CALL" and leg.get("side") == "SELL":
                 if uncovered_call_shares_by_stock > ZERO:
                     warnings.append(
                         f"首 {int(covered_call_shares // d(leg.get('multiplier', 100)))} 張有正股覆蓋（仍可能被指派交貨），"
                         f"超出部分欠缺 {int(uncovered_call_shares_by_stock)} 股屬裸 Call，上行虧損無上限！"
                     )
-                else:
-                    warnings.append("持股已覆蓋賣出 Call，但到期若升穿行使價須按行使價交貨，會令持股數量減少。")
-                return {
-                    "strategy_code": "L7_COVERED_CALL" if uncovered_call_shares_by_stock == ZERO else "CUSTOM",
-                    "strategy_name": "Covered Call 備兌認購" if uncovered_call_shares_by_stock == ZERO else "部分備兌＋裸賣 Call（欠股警告）",
-                    "cashflow_hint": "CREDIT",
-                    "has_unbounded_risk": has_unbounded_risk,
-                    "is_standard_combo": uncovered_call_shares_by_stock == ZERO,
-                    "settlement_style": settlement_style,
-                    "warnings": warnings,
-                    "coverage": coverage,
-                }
+                    return _result("CUSTOM", "自訂組合／待核對（部分備兌＋裸賣 Call 欠股）", "Partial Covered / Naked Call", "CREDIT", False)
+                warnings.append("持股已覆蓋賣出 Call，但到期若升穿行使價須按行使價交貨，會令持股數量減少。")
+                return _result("L7_COVERED_CALL", "Covered Call 備兌認購", "Covered Call", "CREDIT", True, unbounded=False)
         if len(opt_legs) == 2 and len(expiries) <= 1:
             long_p = [l for l in opt_legs if l.get("right") == "PUT" and l.get("side") == "BUY"]
             short_c = [l for l in opt_legs if l.get("right") == "CALL" and l.get("side") == "SELL"]
             if len(long_p) == 1 and len(short_c) == 1 and d(long_p[0]["strike"]) <= d(short_c[0]["strike"]):
-                return {
-                    "strategy_code": "S13",
-                    "strategy_name": "Long Collar 領口策略",
-                    "cashflow_hint": "DEBIT",
-                    "has_unbounded_risk": has_unbounded_risk,
-                    "is_standard_combo": not has_unbounded_risk,
-                    "settlement_style": settlement_style,
-                    "warnings": warnings,
-                    "coverage": coverage,
-                }
+                return _result("S13", "Long Collar 領口策略", "Collar", "CREDIT_OR_DEBIT", not has_unbounded_risk)
 
     # Pure option strategies (no stock leg inside combo, though verified_stock_shares may cover Short Call)
-    if len(stk_legs) == 0 and not non_standard and len(symbols) <= 1 and len(multipliers) <= 1:
+    if len(stk_legs) == 0 and not non_standard:
         # 1-leg option strategies
         if len(opt_legs) == 1:
             leg = opt_legs[0]
             right = leg.get("right")
             side = leg.get("side")
             if right == "CALL" and side == "BUY":
-                return {
-                    "strategy_code": "S01",
-                    "strategy_name": "Long Call 買入認購",
-                    "cashflow_hint": "DEBIT",
-                    "has_unbounded_risk": False,
-                    "is_standard_combo": True,
-                    "settlement_style": settlement_style,
-                    "warnings": warnings,
-                    "coverage": coverage,
-                }
+                return _result("S01", "Long Call 買入認購", "Long Call", "DEBIT", True, unbounded=False)
             if right == "PUT" and side == "BUY":
-                return {
-                    "strategy_code": "S06",
-                    "strategy_name": "Long Put 買入認沽",
-                    "cashflow_hint": "DEBIT",
-                    "has_unbounded_risk": False,
-                    "is_standard_combo": True,
-                    "settlement_style": settlement_style,
-                    "warnings": warnings,
-                    "coverage": coverage,
-                }
+                return _result("S06", "Long Put 買入認沽", "Long Put", "DEBIT", True, unbounded=False)
             if right == "PUT" and side == "SELL":
                 if verified_cash is not None and verified_cash >= short_put_assignment_cash:
-                    return {
-                        "strategy_code": "S02",
-                        "strategy_name": "Cash-Secured Put 現金擔保賣 Put",
-                        "cashflow_hint": "CREDIT",
-                        "has_unbounded_risk": False,
-                        "is_standard_combo": True,
-                        "settlement_style": settlement_style,
-                        "warnings": warnings,
-                        "coverage": coverage,
-                    }
-                warnings.append("擔保未確認：尚未核實足夠現金擔保接貨額，暫記作 Short Put（非 Cash-Secured Put）。")
-                return {
-                    "strategy_code": "SHORT_PUT",
-                    "strategy_name": "Short Put 賣出認沽（現金擔保未核實）",
-                    "cashflow_hint": "CREDIT",
-                    "has_unbounded_risk": False,
-                    "is_standard_combo": True,
-                    "settlement_style": settlement_style,
-                    "warnings": warnings,
-                    "coverage": coverage,
-                }
+                    return _result("S02", "Cash-Secured Put 現金擔保賣 Put", "Cash-Secured Put", "CREDIT", True, unbounded=False)
+                if verified_cash is not None and verified_cash < short_put_assignment_cash:
+                    warnings.append(
+                        f"現金不足：接貨需 ${q2(short_put_assignment_cash)}，已核實現金僅 ${q2(verified_cash)}，不可判定為 Cash-Secured Put，暫記作 Short Put。"
+                    )
+                else:
+                    warnings.append("擔保未確認：尚未核實足夠現金擔保接貨額，暫記作 Short Put（不可單靠賣 Put 判定為 Cash-Secured Put）。")
+                return _result("SHORT_PUT", "Short Put 賣出認沽（現金擔保未核實）", "Short Put", "CREDIT", True, unbounded=False)
             if right == "CALL" and side == "SELL":
                 if verified_stock_shares is not None and verified_stock_shares > ZERO:
                     if uncovered_call_shares_by_stock == ZERO:
                         warnings.append("已有足量可交正股覆蓋（Covered Call），但升穿行使價仍可能被指派交貨。")
-                        return {
-                            "strategy_code": "L7_COVERED_CALL",
-                            "strategy_name": "Covered Call 備兌認購（配對現有持股）",
-                            "cashflow_hint": "CREDIT",
-                            "has_unbounded_risk": False,
-                            "is_standard_combo": True,
-                            "settlement_style": settlement_style,
-                            "warnings": warnings,
-                            "coverage": coverage,
-                        }
-                    else:
-                        covered_ct = int(covered_call_shares // d(leg.get("multiplier", 100)))
-                        warnings.append(
-                            f"現有持股僅覆蓋首 {covered_ct} 張（仍可能交貨），其餘欠缺 {int(uncovered_call_shares_by_stock)} 股屬裸賣 Call！"
-                        )
+                        return _result("L7_COVERED_CALL", "Covered Call 備兌認購（配對現有持股）", "Covered Call", "CREDIT", True, unbounded=False)
+                    covered_ct = int(covered_call_shares // d(leg.get("multiplier", 100)))
+                    warnings.append(
+                        f"Covered Call 股數不足：現有持股僅覆蓋首 {covered_ct} 張（仍可能交貨），其餘欠缺 {int(uncovered_call_shares_by_stock)} 股屬裸賣 Call！"
+                    )
                 else:
-                    warnings.append("不因帳戶有現金就當作 Covered Call；無持股保障屬裸賣 Call（教材別名 Cash-Secured Call），上行損失無上限。")
-                return {
-                    "strategy_code": "S07",
-                    "strategy_name": "Short Call 賣出認購（教材別名 Cash-Secured Call）",
-                    "cashflow_hint": "CREDIT",
-                    "has_unbounded_risk": has_unbounded_risk,
-                    "is_standard_combo": False,
-                    "settlement_style": settlement_style,
-                    "warnings": warnings,
-                    "coverage": coverage,
-                }
+                    warnings.append("不可單靠 Short Call 判定為 Covered Call，亦不因帳戶有現金就當作 Covered Call；無持股保障屬裸賣 Call，上行損失無上限。")
+                return _result("S07", "Short Call 賣出認購（教材別名 Cash-Secured Call）", "Short Call", "CREDIT", False)
 
         # 2-leg option strategies
         if len(opt_legs) == 2:
@@ -814,101 +850,45 @@ def recognize_strategy(
             if e1 == e2 and q1 == q2_r:
                 # Long Straddle: same strike, 1 Long Call + 1 Long Put
                 if k1 == k2 and s1 == "BUY" and s2 == "BUY" and {r1, r2} == {"CALL", "PUT"}:
-                    return {
-                        "strategy_code": "S11",
-                        "strategy_name": "Long Straddle 馬鞍式組合",
-                        "cashflow_hint": "DEBIT",
-                        "has_unbounded_risk": False,
-                        "is_standard_combo": True,
-                        "settlement_style": settlement_style,
-                        "warnings": warnings,
-                        "coverage": coverage,
-                    }
+                    return _result("S11", "Long Straddle 馬鞍式組合", "Long Straddle", "DEBIT", True, unbounded=False)
+                # Short Strangle: Sell Low Put + Sell High Call (k_put < k_call)
+                if s1 == "SELL" and s2 == "SELL" and {r1, r2} == {"CALL", "PUT"}:
+                    p_leg = l1 if r1 == "PUT" else l2
+                    c_leg = l1 if r1 == "CALL" else l2
+                    if d(p_leg["strike"]) < d(c_leg["strike"]):
+                        return _result("SHORT_STRANGLE", "Short Strangle 賣出勒式組合", "Short Strangle", "CREDIT", False)
                 # Vertical spreads: same right, opposite sides, different strikes
                 if r1 == r2 and s1 != s2 and k1 != k2:
                     long_leg = l1 if s1 == "BUY" else l2
                     short_leg = l1 if s1 == "SELL" else l2
                     lk, sk = d(long_leg["strike"]), d(short_leg["strike"])
                     if r1 == "CALL" and lk < sk:
-                        return {
-                            "strategy_code": "S03",
-                            "strategy_name": "Bull Call Spread 牛市看漲價差",
-                            "cashflow_hint": "DEBIT",
-                            "has_unbounded_risk": False,
-                            "is_standard_combo": True,
-                            "settlement_style": settlement_style,
-                            "warnings": warnings,
-                            "coverage": coverage,
-                        }
+                        return _result("S03", "Bull Call Spread 牛市看漲價差", "Bull Call Spread", "DEBIT", True, unbounded=False)
                     if r1 == "CALL" and sk < lk:
-                        return {
-                            "strategy_code": "S09",
-                            "strategy_name": "Bear Call Spread 熊市看漲價差",
-                            "cashflow_hint": "CREDIT",
-                            "has_unbounded_risk": False,
-                            "is_standard_combo": True,
-                            "settlement_style": settlement_style,
-                            "warnings": warnings,
-                            "coverage": coverage,
-                        }
+                        return _result("S09", "Bear Call Spread 熊市看漲價差", "Bear Call Spread", "CREDIT", True, unbounded=False)
                     if r1 == "PUT" and sk > lk:
-                        return {
-                            "strategy_code": "S04",
-                            "strategy_name": "Bull Put Spread 牛市看跌價差",
-                            "cashflow_hint": "CREDIT",
-                            "has_unbounded_risk": False,
-                            "is_standard_combo": True,
-                            "settlement_style": settlement_style,
-                            "warnings": warnings,
-                            "coverage": coverage,
-                        }
+                        return _result("S04", "Bull Put Spread 牛市看跌價差", "Bull Put Spread", "CREDIT", True, unbounded=False)
                     if r1 == "PUT" and lk > sk:
-                        return {
-                            "strategy_code": "S08",
-                            "strategy_name": "Bear Put Spread 熊市看跌價差",
-                            "cashflow_hint": "DEBIT",
-                            "has_unbounded_risk": False,
-                            "is_standard_combo": True,
-                            "settlement_style": settlement_style,
-                            "warnings": warnings,
-                            "coverage": coverage,
-                        }
+                        return _result("S08", "Bear Put Spread 熊市看跌價差", "Bear Put Spread", "DEBIT", True, unbounded=False)
             # Different expiries (Calendar / Diagonal)
             if e1 and e2 and e1 != e2 and r1 == r2 and s1 != s2 and q1 == q2_r:
                 long_leg = l1 if s1 == "BUY" else l2
                 short_leg = l1 if s1 == "SELL" else l2
                 if (long_leg.get("expiry") or "") > (short_leg.get("expiry") or ""):
                     if d(long_leg["strike"]) == d(short_leg["strike"]):
-                        warnings.append("額外補充跨期策略（Calendar Spread，非導師 Excel 主表項目）：須設定近月到期時遠月剩餘價值與波幅假設，不硬套同到期損益。")
-                        return {
-                            "strategy_code": "EXTRA_CALENDAR",
-                            "strategy_name": "Calendar Spread 日曆價差（額外補充）",
-                            "cashflow_hint": "DEBIT",
-                            "has_unbounded_risk": False,
-                            "is_standard_combo": False,
-                            "is_multi_expiry": True,
-                            "settlement_style": settlement_style,
-                            "warnings": warnings,
-                            "coverage": coverage,
-                        }
+                        warnings.append("跨期策略（Calendar Spread）：須設定近月到期時遠月剩餘價值與波幅假設，不硬套同到期損益。")
+                        return _result("EXTRA_CALENDAR", "Calendar Spread 日曆價差", "Calendar Spread", "DEBIT", False, is_multi_expiry=True, unbounded=False)
                     if r1 == "CALL":
                         warnings.append("跨期對角價差（Call Diagonal／PMCC）：分開管理遠近月到期日與短腿 Roll，遠期 LEAPS Call 不可當作持有正股。")
-                        return {
-                            "strategy_code": "S05",
-                            "strategy_name": "Call Diagonal／課堂 PMCC",
-                            "cashflow_hint": "DEBIT",
-                            "has_unbounded_risk": False,
-                            "is_standard_combo": False,
-                            "is_multi_expiry": True,
-                            "settlement_style": settlement_style,
-                            "warnings": warnings,
-                            "coverage": coverage,
-                        }
+                        return _result("S05", "Call Diagonal／課堂 PMCC", "Diagonal Spread", "DEBIT", False, is_multi_expiry=True, unbounded=False)
+                    if r1 == "PUT":
+                        warnings.append("跨期對角價差（Put Diagonal）：分開管理遠近月到期日，不可硬套同到期日損益公式。")
+                        return _result("PUT_DIAGONAL", "Put Diagonal 對角看跌價差", "Diagonal Spread", "DEBIT", False, is_multi_expiry=True, unbounded=False)
                 else:
                     warnings.append("警告：買入腿到期日早於賣出腿到期日（錯到期／反向跨期），賣出腿到期前將暴露無保護風險！")
 
-        # 4-leg Iron Condor (S10): Buy low Put, Sell high Put, Sell low Call, Buy high Call (same expiry, equal ratio)
-        if len(opt_legs) == 4 and len(expiries) == 1:
+        # 4-leg Iron Condor (S10) & Iron Butterfly (IRON_BUTTERFLY)
+        if len(opt_legs) == 4 and len(expiries) <= 1:
             ratios = {d(l.get("ratio", 1)) for l in opt_legs}
             if len(ratios) == 1:
                 lp = [l for l in opt_legs if l["right"] == "PUT" and l["side"] == "BUY"]
@@ -917,67 +897,299 @@ def recognize_strategy(
                 lc = [l for l in opt_legs if l["right"] == "CALL" and l["side"] == "BUY"]
                 if len(lp) == 1 and len(sp) == 1 and len(sc) == 1 and len(lc) == 1:
                     k_lp, k_sp, k_sc, k_lc = d(lp[0]["strike"]), d(sp[0]["strike"]), d(sc[0]["strike"]), d(lc[0]["strike"])
-                    if k_lp < k_sp <= k_sc < k_lc:
+                    if k_lp < k_sp == k_sc < k_lc:
+                        put_w = k_sp - k_lp
+                        call_w = k_lc - k_sc
+                        if put_w != call_w:
+                            warnings.append(f"不等翼鐵蝶：Put 翼闊 {put_w}、Call 翼闊 {call_w}，按較闊一邊（{max(put_w, call_w)}）計算預留及最大虧損。")
+                        return _result("IRON_BUTTERFLY", "Iron Butterfly 鐵蝶式組合", "Iron Butterfly", "CREDIT", True, unbounded=False)
+                    if k_lp < k_sp < k_sc < k_lc:
                         put_w = k_sp - k_lp
                         call_w = k_lc - k_sc
                         if put_w != call_w:
                             warnings.append(f"不等翼鐵鷹：Put 翼闊 {put_w}、Call 翼闊 {call_w}，按較闊一邊（{max(put_w, call_w)}）計算預留及最大虧損。")
-                        return {
-                            "strategy_code": "S10",
-                            "strategy_name": "Iron Condor 收款鐵鷹",
-                            "cashflow_hint": "CREDIT",
-                            "has_unbounded_risk": False,
-                            "is_standard_combo": True,
-                            "settlement_style": settlement_style,
-                            "warnings": warnings,
-                            "coverage": coverage,
-                        }
+                        return _result("S10", "Iron Condor 收款鐵鷹", "Iron Condor", "CREDIT", True, unbounded=False)
 
-    warnings.append("非標準預定義多腿組合（以自訂策略處理），請逐項核對各腿損益與券商保證金。")
-    return {
-        "strategy_code": "CUSTOM",
-        "strategy_name": "自訂多腿組合",
-        "cashflow_hint": "UNKNOWN",
-        "has_unbounded_risk": has_unbounded_risk,
-        "is_standard_combo": False,
-        "is_multi_expiry": len(expiries) > 1,
-        "settlement_style": settlement_style,
-        "warnings": warnings,
-        "coverage": coverage,
-    }
+    warnings.append("未能確認標準預定義策略（標示為「自訂組合／待核對」），絕不強行套用錯誤公式，請逐項核對各腿損益與券商保證金。")
+    return _result("CUSTOM", "自訂組合／待核對", "Custom / Unverified", "UNKNOWN", False, is_multi_expiry=len(expiries) > 1)
+
+
+HIGH_LEVEL_INTENT_LABELS: Dict[str, str] = {
+    "INCOME_CREDIT": "收權利金（Net Credit）",
+    "DIRECTIONAL_DEBIT": "付權利金博升跌（Net Debit）",
+    "ASSIGNMENT_READY": "願意接貨（Cash-Secured Put / Wheel）",
+    "KEEP_SHARES": "保留正股（留意 Covered Call 被指派交貨風險）",
+    "HEDGE": "持股對沖（Protective Put / Collar）",
+    "CLOSE_ONLY": "只想平倉（Buy to Close / Sell to Close）",
+}
+
+
+def _build_intended_sim_copy(intended_strategy: str, legs: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Build a corrected SIMULATION COPY (never modifying user's real trade) for reversed vertical spreads."""
+    opt_legs = [l for l in legs if l.get("asset_class", "OPTION") == "OPTION"]
+    if intended_strategy in ("S04", "S08", "S03", "S09") and len(opt_legs) == 2:
+        strikes = sorted({d(l.get("strike", 0)) for l in opt_legs})
+        if len(strikes) == 2:
+            low_k, high_k = str(strikes[0]), str(strikes[1])
+            exp = opt_legs[0].get("expiry") or ""
+            sym = opt_legs[0].get("symbol") or ""
+            mult = str(opt_legs[0].get("multiplier", "100"))
+            ratio = str(opt_legs[0].get("ratio", "1"))
+            if intended_strategy == "S04":
+                return {
+                    "strategy_code": "S04",
+                    "net_type": "CREDIT",
+                    "legs": [
+                        {"asset_class": "OPTION", "symbol": sym, "expiry": exp, "right": "PUT", "side": "SELL", "open_action": "STO", "strike": high_k, "ratio": ratio, "multiplier": mult},
+                        {"asset_class": "OPTION", "symbol": sym, "expiry": exp, "right": "PUT", "side": "BUY", "open_action": "BTO", "strike": low_k, "ratio": ratio, "multiplier": mult},
+                    ],
+                }
+            if intended_strategy == "S08":
+                return {
+                    "strategy_code": "S08",
+                    "net_type": "DEBIT",
+                    "legs": [
+                        {"asset_class": "OPTION", "symbol": sym, "expiry": exp, "right": "PUT", "side": "BUY", "open_action": "BTO", "strike": high_k, "ratio": ratio, "multiplier": mult},
+                        {"asset_class": "OPTION", "symbol": sym, "expiry": exp, "right": "PUT", "side": "SELL", "open_action": "STO", "strike": low_k, "ratio": ratio, "multiplier": mult},
+                    ],
+                }
+            if intended_strategy == "S03":
+                return {
+                    "strategy_code": "S03",
+                    "net_type": "DEBIT",
+                    "legs": [
+                        {"asset_class": "OPTION", "symbol": sym, "expiry": exp, "right": "CALL", "side": "BUY", "open_action": "BTO", "strike": low_k, "ratio": ratio, "multiplier": mult},
+                        {"asset_class": "OPTION", "symbol": sym, "expiry": exp, "right": "CALL", "side": "SELL", "open_action": "STO", "strike": high_k, "ratio": ratio, "multiplier": mult},
+                    ],
+                }
+            if intended_strategy == "S09":
+                return {
+                    "strategy_code": "S09",
+                    "net_type": "CREDIT",
+                    "legs": [
+                        {"asset_class": "OPTION", "symbol": sym, "expiry": exp, "right": "CALL", "side": "SELL", "open_action": "STO", "strike": low_k, "ratio": ratio, "multiplier": mult},
+                        {"asset_class": "OPTION", "symbol": sym, "expiry": exp, "right": "CALL", "side": "BUY", "open_action": "BTO", "strike": high_k, "ratio": ratio, "multiplier": mult},
+                    ],
+                }
+    return None
 
 
 def compare_intent_vs_actual(
     intended_strategy: Optional[str],
     recognized: Dict[str, Any],
     net_type: Optional[str] = None,
+    legs: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
-    """Compare user's stated intent against independently recognized structure.
-    Never alters the legs. Returns clear Cantonese mismatch warning if reversed/different.
+    """Compare user's stated intent AND cashflow direction against independently recognized structure.
+    Never alters the legs. Detects BUG 01 (Strategy vs Credit/Debit contradiction) and provides two recovery options.
     """
-    if not intended_strategy or intended_strategy in ("UNDECIDED", "CLOSE_ONLY"):
-        return {"matches_intent": True, "alert": None, "suggest_sim_compare": False}
-
-    actual_code = recognized.get("strategy_code")
-    if intended_strategy == actual_code:
-        return {"matches_intent": True, "alert": None, "suggest_sim_compare": False}
-
-    intended_meta = STRATEGY_BY_ID.get(intended_strategy, {"name_zh": intended_strategy, "name_en": intended_strategy})
+    actual_code = recognized.get("strategy_code", "CUSTOM")
+    actual_en = recognized.get("strategy_name_en") or STRATEGY_BY_ID.get(actual_code, {}).get("name_en") or recognized.get("strategy_name", actual_code)
     actual_name = recognized.get("strategy_name", actual_code)
-    cash_hint = recognized.get("cashflow_hint") or net_type or "UNKNOWN"
-    cash_phrase = "開倉會收錢（Net Credit）" if cash_hint == "CREDIT" else ("開倉會畀錢（Net Debit）" if cash_hint == "DEBIT" else "請核對開倉收付方向")
+    expected_cf = recognized.get("cashflow_hint", "UNKNOWN")
+    entered_cf = (net_type or "").upper()
 
-    # Specific buy/sell reversal pairs
-    reversal_pairs = {("S04", "S08"), ("S08", "S04"), ("S03", "S09"), ("S09", "S03")}
-    is_reversed = (intended_strategy, actual_code) in reversal_pairs
-    prefix = "⚠️ 方向倒轉警示：" if is_reversed else "⚠️ 策略與意圖不符："
-    alert = (
-        f"{prefix}你想做 {intended_meta['name_en']}，但實際輸入係 {actual_name}。"
-        f"{cash_phrase}。系統已保留你輸入嘅真實腿方向，唔會暗改。要唔要另開模擬副本比較？"
+    # 1. Check actual strategy vs Credit/Debit cashflow contradiction (BUG 01)
+    cashflow_conflict = (
+        expected_cf in ("CREDIT", "DEBIT")
+        and entered_cf in ("CREDIT", "DEBIT")
+        and expected_cf != entered_cf
     )
+
+    # 2. Check intended strategy vs actual recognized structure
+    matches_intent = True
+    is_reversed = False
+    intended_en = ""
+    if intended_strategy and intended_strategy not in ("UNDECIDED",):
+        if intended_strategy == "CLOSE_ONLY":
+            if not recognized.get("has_closing_legs"):
+                matches_intent = False
+        elif intended_strategy == "INCOME_CREDIT":
+            if expected_cf == "DEBIT" or entered_cf == "DEBIT":
+                matches_intent = False
+        elif intended_strategy == "DIRECTIONAL_DEBIT":
+            if expected_cf == "CREDIT" or entered_cf == "CREDIT":
+                matches_intent = False
+        elif intended_strategy == "ASSIGNMENT_READY":
+            if actual_code not in ("S02", "SHORT_PUT", "S14"):
+                matches_intent = False
+        elif intended_strategy == "KEEP_SHARES":
+            # Selling calls risks shares being called away!
+            if actual_code in ("L7_COVERED_CALL", "S07", "S13") or recognized.get("coverage", {}).get("short_call_shares_needed", "0") not in ("0", "0.00"):
+                matches_intent = False
+        elif intended_strategy == "HEDGE":
+            if actual_code not in ("S12", "S13", "S06"):
+                matches_intent = False
+        else:
+            if intended_strategy != actual_code:
+                matches_intent = False
+                reversal_pairs = {("S04", "S08"), ("S08", "S04"), ("S03", "S09"), ("S09", "S03")}
+                is_reversed = (intended_strategy, actual_code) in reversal_pairs
+            intended_meta = STRATEGY_BY_ID.get(intended_strategy, {"name_zh": intended_strategy, "name_en": intended_strategy})
+            intended_en = intended_meta["name_en"]
+
+    expected_phrase = (
+        "正常開倉需要支付權利金 Net Debit。"
+        if expected_cf == "DEBIT"
+        else ("正常開倉應收取權利金 Net Credit。" if expected_cf == "CREDIT" else "請核對開倉收付方向。")
+    )
+
+    recovery_options: List[Dict[str, Any]] = []
+    if cashflow_conflict or not matches_intent:
+        sim_copy = _build_intended_sim_copy(intended_strategy or "", legs or []) if intended_strategy else None
+        recovery_options.append(
+            {
+                "action": "FIX_TO_INTENT_SIM",
+                "label": "按原本意圖建立修正模擬副本",
+                "description": "保留現有紀錄不變，按原本意圖建立新的模擬副本核對",
+                "sim_copy": sim_copy,
+            }
+        )
+        recovery_options.append(
+            {
+                "action": "KEEP_ACTUAL_RECHECK_CASHFLOW",
+                "label": "保留實際方向重新核對收付",
+                "description": f"保留實際合約腿，重新核對收付方向（正常應為 Net {expected_cf.title() if expected_cf in ('CREDIT', 'DEBIT') else 'Credit/Debit'}）",
+                "expected_net_type": expected_cf if expected_cf in ("CREDIT", "DEBIT") else None,
+            }
+        )
+
+    # Exact BUG 01 message format when intent mismatches AND/OR cashflow contradicts
+    if cashflow_conflict and not matches_intent and intended_en:
+        alert = (
+            f"你原本想做 {intended_en}，但目前輸入的組合是 {actual_en}。"
+            f"{expected_phrase}請核對買賣方向及行使價。"
+        )
+    elif cashflow_conflict:
+        alert = (
+            f"方向與收付矛盾：目前輸入的組合是 {actual_en}，{expected_phrase}"
+            f"你目前選擇了 Net {entered_cf.title()}，系統已停止正常計算。請核對買賣方向、行使價及收付方向。"
+        )
+    elif not matches_intent:
+        if intended_strategy == "CLOSE_ONLY":
+            alert = "⚠️ 開平倉方向混淆：你的意圖是「我只想平倉」，但目前合約腿為開倉動作（BTO / STO）。平倉請於持倉卡片點「部分／全部平倉」，避免誤開反方向新倉！"
+        elif intended_strategy == "KEEP_SHARES":
+            alert = f"⚠️ 保留正股衝突：你的意圖是「我想保留正股」，但目前組合（{actual_name}）包含賣出 Call，若股價升穿行使價將面臨被指派交出正股的風險。"
+        elif intended_strategy in HIGH_LEVEL_INTENT_LABELS:
+            alert = f"⚠️ 策略與意圖不符：你選擇的交易意圖是「{HIGH_LEVEL_INTENT_LABELS[intended_strategy]}」，但實際輸入組合為 {actual_name}。{expected_phrase}系統已保留你輸入的真實腿方向，不會靜默修改。"
+        else:
+            prefix = "⚠️ 方向倒轉警示：" if is_reversed else "⚠️ 策略與意圖不符："
+            alert = (
+                f"{prefix}你原本想做 {intended_en or intended_strategy}，但目前輸入的組合是 {actual_en}（{actual_name}）。"
+                f"{expected_phrase}系統已保留你輸入的真實腿方向，不會靜默修改。"
+            )
+    else:
+        alert = None
+
     return {
-        "matches_intent": False,
+        "matches_intent": matches_intent,
+        "cashflow_conflict": cashflow_conflict,
+        "expected_net_type": expected_cf,
+        "entered_net_type": entered_cf,
         "is_reversed": is_reversed,
+        "block_calculation": cashflow_conflict,
         "alert": alert,
-        "suggest_sim_compare": True,
+        "suggest_sim_compare": (not matches_intent) or cashflow_conflict,
+        "recovery_options": recovery_options,
+    }
+
+
+def evaluate_pre_trade_safety(
+    recognized: Dict[str, Any],
+    intent_check: Dict[str, Any],
+    payoff: Dict[str, Any],
+    legs: List[Dict[str, Any]],
+    net_type: str,
+    price: Decimal,
+    sets: Decimal,
+    multiplier: Decimal,
+    total_fees: Decimal = ZERO,
+    spot_price: Optional[Decimal] = None,
+    price_source: str = "MID",
+) -> Dict[str, Any]:
+    """Part 5 Pre-Trade Safety Check with 3-tier traffic-light system (GREEN / YELLOW / RED)."""
+    red_items: List[str] = []
+    yellow_items: List[str] = []
+    info_items: List[str] = []
+
+    opt_legs = [l for l in legs if l.get("asset_class", "OPTION") == "OPTION"]
+    cov = recognized.get("coverage") or {}
+
+    # 1. Hard RED blockers
+    if payoff.get("calculation_blocked"):
+        red_items.append(payoff.get("block_reason") or "輸入存在嚴重矛盾或無效數值，已停止正常計算。")
+    if intent_check.get("cashflow_conflict") and intent_check.get("alert"):
+        if intent_check["alert"] not in red_items:
+            red_items.insert(0, intent_check["alert"])
+    if recognized.get("mixed_open_close"):
+        red_items.append("開倉與平倉動作混合：請分開核對，避免把平倉單誤填成開倉單。")
+    if intent_check.get("alert") and not intent_check.get("matches_intent") and intent_check.get("is_reversed"):
+        if not intent_check.get("cashflow_conflict"):
+            yellow_items.append(intent_check["alert"])
+    elif intent_check.get("alert") and not intent_check.get("matches_intent") and not intent_check.get("cashflow_conflict"):
+        yellow_items.append(intent_check["alert"])
+
+    # 2. Naked Call / Covered Call / Cash-Secured Put checks
+    if d(cov.get("net_naked_call_shares", "0"), ZERO) > ZERO:
+        yellow_items.append(f"裸賣 Call 警告：尚欠 {int(d(cov['net_naked_call_shares'], ZERO))} 股可交正股（無保護長 Call），上行虧損無上限。")
+    elif d(cov.get("uncovered_call_shares_by_stock", "0"), ZERO) > ZERO and recognized.get("strategy_code") == "CUSTOM":
+        yellow_items.append(f"Covered Call 股數不足：尚欠 {int(d(cov['uncovered_call_shares_by_stock'], ZERO))} 股。")
+    if recognized.get("strategy_code") == "SHORT_PUT":
+        yellow_items.append(f"Cash-Secured Put 現金未確認或不足（接貨需 ${cov.get('short_put_assignment_cash', '0.00')}）。")
+
+    # 3. Common numerical & input traps
+    if multiplier != Decimal("100") and multiplier > ZERO and opt_legs:
+        yellow_items.append(f"非標準合約乘數（Multiplier = {multiplier}）：標準美股期權通常為 100，請核對合約規格。")
+
+    strikes = [d(l.get("strike", 0), ZERO) for l in opt_legs if l.get("strike") not in (None, "")]
+    if len(opt_legs) == 2 and opt_legs[0].get("right") == opt_legs[1].get("right") and opt_legs[0].get("side") != opt_legs[1].get("side"):
+        w = abs(d(opt_legs[0].get("strike", 0), ZERO) - d(opt_legs[1].get("strike", 0), ZERO))
+        if w > ZERO and price >= w * Decimal("5") and price >= Decimal("50"):
+            yellow_items.append(
+                f"疑似填錯單位：你填了每股 ${price}，遠高於價差闊度 ${w}。請核對是否誤將「成張單總金額」當作「每股價格」（例如總額 $200 應填每股 $2.00）。"
+            )
+    if strikes and price > ZERO:
+        min_k = min(strikes)
+        if spot_price and spot_price > ZERO and abs(price - spot_price) <= spot_price * Decimal("0.08") and len(opt_legs) >= 1:
+            yellow_items.append(f"疑似將正股價（${spot_price}）誤當作期權金（${price}），請核對每股期權金報價！")
+        elif price >= min_k and recognized.get("strategy_code") in ("S01", "S02", "S03", "S04", "S06", "S07", "S08", "S09", "S10", "IRON_BUTTERFLY", "SHORT_PUT"):
+            yellow_items.append(f"期權金（${price}）高於或等於行使價（${min_k}），請核對是否將「正股股價」或「成張單總金額」誤填在每股期權金欄！")
+
+    # 4. Expiry / 0DTE / Settlement Session checks
+    if payoff.get("is_0dte"):
+        yellow_items.append("0DTE 當日到期警告：Gamma 與到期夾腿（Pin Risk）極高，並請核對所屬 AM/PM 結算及最後交易時間。")
+    if recognized.get("settlement_session") == "UNKNOWN" and opt_legs:
+        yellow_items.append("結算時段（AM / PM）未確認：請人工核對券商合約規格與最後交易時間，切勿假設所有期權在同一時間停止交易。")
+    if recognized.get("strategy_code") == "CUSTOM":
+        yellow_items.append("目前為「自訂組合／待核對」，請逐腿核對行使價、方向及券商保證金。")
+    if payoff.get("fee_exceeds_max_profit"):
+        yellow_items.append(f"開平總費用（${q2(total_fees)}）高於或等於理論最大毛利，扣費後淨利為負或零！")
+
+    # 5. Last Price warning
+    if (price_source or "").upper() == "LAST":
+        yellow_items.append("切勿將 Last Price（最後成交價）當作實際可成交價！期權流動性價差較大，落單前請以券商實時 Bid / Ask / Mid 報價為準。")
+    else:
+        info_items.append("落單前請以券商實時 Bid / Ask 報價核對，切勿單靠 Last Price 當作保證成交價。")
+
+    # Determine 3-tier status
+    if red_items:
+        level = "RED"
+        title = "🔴 紅色警示：方向矛盾或計算無效（已停止輸出損益及平倉價）"
+        disclaimer = "請先修正方向、行使價、到期日或收付口徑，系統不會靜默修改你的真實輸入。"
+    elif yellow_items:
+        level = "YELLOW"
+        title = "🟡 黃色提示：資料不足或需要額外核對"
+        disclaimer = "請逐項確認上方黃色提醒（如現金／持股擔保、0DTE、AM/PM 結算或報價口徑）後再作決定。"
+    else:
+        level = "GREEN"
+        title = "🟢 綠色：結構核對通過"
+        disclaimer = "綠色只代表輸入結構通過核對，不代表交易安全或值得買入。"
+
+    return {
+        "level": level,
+        "title": title,
+        "disclaimer": disclaimer,
+        "red_items": red_items,
+        "yellow_items": yellow_items,
+        "info_items": info_items,
     }

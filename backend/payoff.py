@@ -4,7 +4,7 @@ import math
 from decimal import Decimal
 from typing import Any, Dict, List, Optional, Tuple
 
-from .money import ZERO, d, d_opt, q2, q4, round_to_tick
+from .money import ZERO, current_ny_date, d, d_opt, q2, q4, round_to_tick
 from .strategies import recognize_strategy
 
 
@@ -48,9 +48,10 @@ def evaluate_expiry_pnl(
         mult = d(opt_legs[0].get("multiplier", 100)) if opt_legs else Decimal("100")
 
     # Initial option cashflow (CREDIT = +, DEBIT = -)
-    if net_type == "CREDIT":
+    nt = (net_type or "").upper()
+    if nt == "CREDIT":
         initial_opt_cf = abs(d(net_option_price)) * mult * sets
-    elif net_type == "DEBIT":
+    elif nt == "DEBIT":
         initial_opt_cf = -abs(d(net_option_price)) * mult * sets
     else:
         initial_opt_cf = ZERO
@@ -67,6 +68,47 @@ def evaluate_expiry_pnl(
     }
 
 
+def _blocked_payoff_response(
+    recognized: Dict[str, Any],
+    block_reason: str,
+    *,
+    is_multi_expiry: bool = False,
+    direction_cashflow_conflict: bool = False,
+    expired_contract_blocked: bool = False,
+    is_0dte: bool = False,
+    expiry_alerts: Optional[List[str]] = None,
+    extra: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    res: Dict[str, Any] = {
+        "recognized": recognized,
+        "is_multi_expiry": is_multi_expiry,
+        "same_expiry_formula_blocked": True,
+        "calculation_blocked": True,
+        "direction_cashflow_conflict": direction_cashflow_conflict,
+        "expired_contract_blocked": expired_contract_blocked,
+        "is_0dte": is_0dte,
+        "expiry_alerts": expiry_alerts or [],
+        "block_reason": block_reason,
+        "has_unbounded_profit": False,
+        "has_unbounded_loss": False,
+        "max_gross_profit": None,
+        "max_gross_loss": None,
+        "max_net_profit": None,
+        "max_net_loss": None,
+        "breakevens_gross": [],
+        "breakevens_net": [],
+        "breakevens": [],
+        "formula_check": {},
+        "scenarios": [],
+        "curve": [],
+        "fee_exceeds_max_profit": False,
+        "notes": [block_reason],
+    }
+    if extra:
+        res.update(extra)
+    return res
+
+
 def compute_payoff(
     legs: List[Dict[str, Any]],
     net_option_price: Decimal,
@@ -77,24 +119,154 @@ def compute_payoff(
     verified_stock_shares: Optional[Decimal] = None,
     far_leg_assumption: Optional[Dict[str, Any]] = None,
     spot_points: Optional[List[Decimal]] = None,
+    allow_expired: bool = True,
+    evaluation_date_ny: Optional[str] = None,
+    settlement_session: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Full payoff analysis using independent per-leg intrinsic verification,
-    piecewise breakevens, unbounded tail detection, and closed-form cross-check.
+    """Single Unified Financial Calculation Core (V2.1).
+    Uses independent per-leg intrinsic verification, piecewise breakevens, unbounded tail detection,
+    closed-form cross-check, direction/cashflow contradiction blocking (BUG 01), and NY expiry/0DTE guards.
     """
+    nt = (net_type or "").upper()
+    sets_d = d(sets)
+    price_d = d(net_option_price)
+    fees_d = d(total_fees)
+
     recognized = recognize_strategy(
         legs,
         verified_cash=verified_cash,
         verified_stock_shares=verified_stock_shares,
-        sets=sets,
+        sets=max(sets_d, Decimal("1")),
+        settlement_session=settlement_session,
     )
     opt_legs = [l for l in legs if l.get("asset_class", "OPTION") == "OPTION"]
     stk_legs = [l for l in legs if l.get("asset_class") == "STOCK" or l.get("right") == "STOCK"]
 
-    # Check multi-expiry (Calendar / Diagonal) -> do NOT apply same-expiry formula!
+    # 1. Basic numeric sanity guards (sets, multiplier, strikes, ratios, fees, negative price)
+    if sets_d <= ZERO:
+        return _blocked_payoff_response(recognized, "合約組數（Sets）必須大於 0，已停止正常計算，請核對輸入。")
+    if fees_d < ZERO:
+        return _blocked_payoff_response(recognized, "手續費不可為負數，已停止正常計算，請核對輸入。")
+    if price_d < ZERO:
+        return _blocked_payoff_response(recognized, "期權淨報價不可為負數，已停止正常計算，請核對買賣方向與收付口徑。")
+    for leg in opt_legs:
+        if d(leg.get("multiplier", 100), ZERO) <= ZERO:
+            return _blocked_payoff_response(recognized, "合約乘數（Multiplier）無效（須大於 0），已停止正常計算，請核對合約規格。")
+        if d(leg.get("strike", 0), ZERO) <= ZERO:
+            return _blocked_payoff_response(recognized, "期權行使價（Strike）必須大於 0，已停止正常計算，請核對行使價。")
+        if d(leg.get("ratio", 1), ZERO) <= ZERO:
+            return _blocked_payoff_response(recognized, "合約比例（Ratio）必須大於 0，已停止正常計算，請核對腿數比例。")
+
+    # 2. Expiry & 0DTE checks using America/New_York trading date
+    today_ny = evaluation_date_ny or current_ny_date()
+    expiry_alerts: List[str] = []
+    is_0dte = False
+    expired_dates: List[str] = []
+    for leg in opt_legs:
+        exp = (leg.get("expiry") or "").strip()
+        if not exp:
+            continue
+        if exp < today_ny:
+            expired_dates.append(exp)
+        elif exp == today_ny:
+            is_0dte = True
+
+    if expired_dates and not allow_expired:
+        uniq_exp = ", ".join(sorted(set(expired_dates)))
+        return _blocked_payoff_response(
+            recognized,
+            f"已阻止計算：偵測到已過期合約（到期日 {uniq_exp} 早於紐約交易日 {today_ny}）。新倉不可使用已過期合約；如作歷史覆盤請切換至「歷史交易／覆盤模式」。",
+            expired_contract_blocked=True,
+            expiry_alerts=[f"已過期合約：{uniq_exp} < 紐約日期 {today_ny}"],
+        )
+    if expired_dates and allow_expired:
+        expiry_alerts.append(f"歷史／覆盤模式：包含過去到期日（{', '.join(sorted(set(expired_dates)))}），僅供覆盤參考，不可直接當作新倉落單。")
+
+    if is_0dte:
+        sess = recognized.get("settlement_session", "UNKNOWN")
+        if sess == "AM":
+            expiry_alerts.append(
+                f"0DTE（AM 結算警告）：到期日即紐約今日（{today_ny}）。AM 結算期權通常於到期前一日收市已停止交易，並以今日開市結算價定價，請人工核對券商最後交易時間！"
+            )
+        elif sess == "PM":
+            expiry_alerts.append(
+                f"0DTE（PM 結算警告）：到期日即紐約今日（{today_ny}）。Gamma 與夾腿風險極高；請核對券商截單時間（美股／ETF 與 XSP／SPXW 停止交易時間未必相同）。"
+            )
+        else:
+            expiry_alerts.append(
+                f"0DTE（結算時間未確認 — 必須人工核對）：到期日即紐約今日（{today_ny}），未能確認屬 AM 還是 PM 結算，切勿假設所有期權在同一時間停止交易！"
+            )
+    elif opt_legs and recognized.get("settlement_session") == "UNKNOWN":
+        expiry_alerts.append("未能自動確認 AM / PM 結算時段，請人工核對券商合約規格與最後交易時間。")
+
+    # 3. BUG 01: Direction vs Credit / Debit contradiction HARD STOP
+    expected_cf = recognized.get("cashflow_hint", "UNKNOWN")
+    if expected_cf in ("CREDIT", "DEBIT") and nt in ("CREDIT", "DEBIT") and nt != expected_cf:
+        actual_en = recognized.get("strategy_name_en") or recognized.get("strategy_name")
+        exp_phrase = "正常開倉需要支付權利金 Net Debit" if expected_cf == "DEBIT" else "正常開倉應收取權利金 Net Credit"
+        return _blocked_payoff_response(
+            recognized,
+            f"方向與收付矛盾：目前輸入的組合是 {actual_en}，{exp_phrase}，與你選擇的 Net {nt.title()} 衝突。已停止輸出最大盈利、最大虧損、Breakeven、止賺價及盈虧圖，請核對買賣方向及行使價。",
+            direction_cashflow_conflict=True,
+            is_0dte=is_0dte,
+            expiry_alerts=expiry_alerts,
+        )
+
+    # 4. Equal-strike vertical spread guard (same right, opposite sides, same expiry, k1 == k2)
+    if len(opt_legs) == 2 and len(stk_legs) == 0:
+        l1, l2 = opt_legs[0], opt_legs[1]
+        if (
+            l1.get("right") == l2.get("right")
+            and l1.get("side") != l2.get("side")
+            and (l1.get("expiry") or "") == (l2.get("expiry") or "")
+            and d(l1.get("strike", 0)) == d(l2.get("strike", 0))
+        ):
+            return _blocked_payoff_response(
+                recognized,
+                "兩腿行使價相同（價差闊度 W = 0），無法構成標準垂直價差，已停止正常計算，請核對行使價。",
+                is_0dte=is_0dte,
+                expiry_alerts=expiry_alerts,
+            )
+
+    # 5. Zero net premium guard (except zero-cost Collar S13)
+    code = recognized.get("strategy_code")
+    if price_d == ZERO and code != "S13":
+        return _blocked_payoff_response(
+            recognized,
+            "淨權利金（Net Premium）必須大於 0，已停止正常計算，請核對每股報價（特殊零成本成交請另作獨立核對）。",
+            is_0dte=is_0dte,
+            expiry_alerts=expiry_alerts,
+        )
+
+    # 6. Standard Vertical Spread & Iron Condor / Iron Butterfly premium >= width guard
+    if code in ("S03", "S04", "S08", "S09") and len(opt_legs) == 2:
+        W = abs(d(opt_legs[0]["strike"]) - d(opt_legs[1]["strike"]))
+        if W <= ZERO:
+            return _blocked_payoff_response(recognized, "價差闊度無效（W ≤ 0），已停止正常計算。", is_0dte=is_0dte, expiry_alerts=expiry_alerts)
+        if price_d >= W:
+            return _blocked_payoff_response(
+                recognized,
+                f"標準垂直價差淨權利金（${price_d}）大於或等於價差闊度（${W}），已停止正常計算。請核對是否誤把總金額當作每股價，或核對行使價（特殊套利成交請獨立核對）。",
+                is_0dte=is_0dte,
+                expiry_alerts=expiry_alerts,
+            )
+    elif code in ("S10", "IRON_BUTTERFLY") and len(opt_legs) == 4:
+        puts = sorted([d(l["strike"]) for l in opt_legs if l["right"] == "PUT"])
+        calls = sorted([d(l["strike"]) for l in opt_legs if l["right"] == "CALL"])
+        wider_w = max(puts[1] - puts[0], calls[1] - calls[0])
+        if wider_w <= ZERO or price_d >= wider_w:
+            return _blocked_payoff_response(
+                recognized,
+                f"組合淨權利金（${price_d}）大於或等於較闊翼闊度（${wider_w}），已停止正常計算，請核對報價及行使價。",
+                is_0dte=is_0dte,
+                expiry_alerts=expiry_alerts,
+            )
+
+    # 7. Check multi-expiry (Calendar / Diagonal) -> do NOT apply same-expiry formula!
     expiries = {l.get("expiry") for l in opt_legs if l.get("expiry")}
     if len(expiries) > 1 or recognized.get("is_multi_expiry"):
         mult = d(opt_legs[0].get("multiplier", 100)) if opt_legs else Decimal("100")
-        net_cf = (abs(d(net_option_price)) if net_type == "CREDIT" else -abs(d(net_option_price))) * mult * sets
+        net_cf = (abs(price_d) if nt == "CREDIT" else -abs(price_d)) * mult * sets_d
         assumption = far_leg_assumption or {}
         far_est_val = d_opt(assumption.get("far_leg_residual_value"))
         near_assumptions_ready = far_est_val is not None and bool(assumption.get("iv")) and bool(assumption.get("near_expiry"))
@@ -102,9 +274,14 @@ def compute_payoff(
             "recognized": recognized,
             "is_multi_expiry": True,
             "same_expiry_formula_blocked": True,
+            "calculation_blocked": False,
+            "direction_cashflow_conflict": False,
+            "expired_contract_blocked": False,
+            "is_0dte": is_0dte,
+            "expiry_alerts": expiry_alerts,
             "block_reason": "跨期組合（Calendar / Diagonal）不可硬套同到期日損益公式，須獨立管理遠月剩餘價值與波幅假設。",
             "initial_net_cashflow": str(q2(net_cf)),
-            "total_fees": str(q2(total_fees)),
+            "total_fees": str(q2(fees_d)),
             "far_leg_assumption": {
                 "far_leg_residual_value": str(q2(far_est_val)) if far_est_val is not None else None,
                 "iv": assumption.get("iv"),
@@ -115,24 +292,21 @@ def compute_payoff(
             "max_gross_loss": None,
             "max_net_profit": None,
             "max_net_loss": None,
+            "breakevens_gross": [],
+            "breakevens_net": [],
             "breakevens": [],
             "curve": [],
+            "fee_exceeds_max_profit": False,
         }
 
-    # Check non-standard contracts -> block standard spread inference
+    # 8. Check non-standard contracts -> block standard spread inference
     if any(l.get("is_standard") is False for l in opt_legs):
-        return {
-            "recognized": recognized,
-            "is_multi_expiry": False,
-            "same_expiry_formula_blocked": True,
-            "block_reason": "包含非標準／調整合約，已阻止以普通價差公式推算損益及可開張數，請以券商合約規格為準。",
-            "max_gross_profit": None,
-            "max_gross_loss": None,
-            "max_net_profit": None,
-            "max_net_loss": None,
-            "breakevens": [],
-            "curve": [],
-        }
+        return _blocked_payoff_response(
+            recognized,
+            "包含非標準／調整合約，已阻止以普通價差公式推算損益及可開張數，請以券商合約規格為準。",
+            is_0dte=is_0dte,
+            expiry_alerts=expiry_alerts,
+        )
 
     strikes = sorted({d(l.get("strike", 0)) for l in legs if l.get("strike") is not None and l.get("strike") != ""})
     if not strikes:
@@ -154,16 +328,16 @@ def compute_payoff(
         ratio = d(leg.get("ratio", 1))
         mult = d(leg.get("multiplier", 100 if ac == "OPTION" else 1))
         if ac == "STOCK" or leg.get("right") == "STOCK":
-            upside_slope += sign * ratio * mult * sets
+            upside_slope += sign * ratio * mult * sets_d
         elif leg.get("right") == "CALL":
-            upside_slope += sign * ratio * mult * sets
+            upside_slope += sign * ratio * mult * sets_d
 
     has_unbounded_profit = upside_slope > ZERO
     has_unbounded_loss = upside_slope < ZERO
 
     # Evaluate at all kink points
     kink_evals = [
-        evaluate_expiry_pnl(legs, s, net_option_price, net_type, sets, total_fees)
+        evaluate_expiry_pnl(legs, s, price_d, nt, sets_d, fees_d)
         for s in kinks
     ]
 
@@ -195,7 +369,6 @@ def compute_payoff(
 
     # Max profit / max loss across finite kinks (excluding artificial high_probe if unbounded)
     finite_evals = kink_evals[:-1] if (has_unbounded_profit or has_unbounded_loss) else kink_evals
-    # Still include one point slightly above max_k when bounded on upside (slope == 0)
     if upside_slope == ZERO:
         finite_evals = kink_evals
 
@@ -207,52 +380,57 @@ def compute_payoff(
     min_net_pnl = None if has_unbounded_loss else min(e["net_pnl"] for e in finite_evals)
     max_net_loss = None if min_net_pnl is None else max(ZERO, -min_net_pnl)
 
-    # Closed-form verification for standard credit/debit vertical spreads & Iron Condor
+    # Closed-form verification for standard credit/debit vertical spreads, Iron Condor & Iron Butterfly
     formula_check: Dict[str, Any] = {}
-    code = recognized.get("strategy_code")
     mult = d(opt_legs[0].get("multiplier", 100)) if opt_legs else Decimal("100")
-    N = mult * sets
+    N = mult * sets_d
     if code in ("S03", "S04", "S08", "S09") and len(opt_legs) == 2:
         W = abs(d(opt_legs[0]["strike"]) - d(opt_legs[1]["strike"]))
         if code in ("S04", "S09"):
-            C = abs(d(net_option_price)) if net_type == "CREDIT" else -abs(d(net_option_price))
+            C = abs(price_d)
             formula_check = {
                 "type": "CREDIT_SPREAD",
                 "width": str(W),
                 "N": str(N),
                 "formula_max_gross_profit": str(q2(C * N)),
                 "formula_max_gross_loss": str(q2((W - C) * N)),
+                "formula_max_net_profit": str(q2(C * N - fees_d)),
+                "formula_max_net_loss": str(q2((W - C) * N + fees_d)),
                 "matches_intrinsic_engine": (
                     max_gross_profit == q2(C * N) and max_gross_loss == q2((W - C) * N)
                 ),
             }
         else:
-            D = abs(d(net_option_price)) if net_type == "DEBIT" else -abs(d(net_option_price))
+            D = abs(price_d)
             formula_check = {
                 "type": "DEBIT_SPREAD",
                 "width": str(W),
                 "N": str(N),
                 "formula_max_gross_profit": str(q2((W - D) * N)),
                 "formula_max_gross_loss": str(q2(D * N)),
+                "formula_max_net_profit": str(q2((W - D) * N - fees_d)),
+                "formula_max_net_loss": str(q2(D * N + fees_d)),
                 "matches_intrinsic_engine": (
                     max_gross_profit == q2((W - D) * N) and max_gross_loss == q2(D * N)
                 ),
             }
-    elif code == "S10" and len(opt_legs) == 4:
+    elif code in ("S10", "IRON_BUTTERFLY") and len(opt_legs) == 4:
         puts = sorted([d(l["strike"]) for l in opt_legs if l["right"] == "PUT"])
         calls = sorted([d(l["strike"]) for l in opt_legs if l["right"] == "CALL"])
         put_w = puts[1] - puts[0]
         call_w = calls[1] - calls[0]
         max_w = max(put_w, call_w)
-        C = abs(d(net_option_price))
+        C = abs(price_d)
         formula_check = {
-            "type": "IRON_CONDOR",
+            "type": "IRON_CONDOR" if code == "S10" else "IRON_BUTTERFLY",
             "put_width": str(put_w),
             "call_width": str(call_w),
             "wider_wing": str(max_w),
             "N": str(N),
             "formula_max_gross_profit": str(q2(C * N)),
             "formula_max_gross_loss": str(q2((max_w - C) * N)),
+            "formula_max_net_profit": str(q2(C * N - fees_d)),
+            "formula_max_net_loss": str(q2((max_w - C) * N + fees_d)),
             "matches_intrinsic_engine": (
                 max_gross_profit == q2(C * N) and max_gross_loss == q2((max_w - C) * N)
             ),
@@ -280,23 +458,33 @@ def compute_payoff(
             "gross_pnl": str(ev["gross_pnl"]),
             "net_pnl": str(ev["net_pnl"]),
         }
-        for ev in (evaluate_expiry_pnl(legs, s, net_option_price, net_type, sets, total_fees) for s in grid)
+        for ev in (evaluate_expiry_pnl(legs, s, price_d, nt, sets_d, fees_d) for s in grid)
     ]
 
-    # Scenario check for S12 Protective Put & S13 Collar (drop below put, middle range, rally above call/strike)
+    # Scenario check for S12 Protective Put & S13 Collar
     scenarios: List[Dict[str, Any]] = []
     if code in ("S12", "S13"):
         s_low = max(ZERO, min_k - Decimal("10"))
         s_mid = q2((min_k + max_k) / Decimal("2")) if max_k > min_k else min_k
         s_high = max_k + Decimal("15")
         for label, s_val in (("跌穿保護價", s_low), ("區間內", s_mid), ("升穿上方", s_high)):
-            ev = evaluate_expiry_pnl(legs, s_val, net_option_price, net_type, sets, total_fees)
+            ev = evaluate_expiry_pnl(legs, s_val, price_d, nt, sets_d, fees_d)
             scenarios.append({"label": label, "spot": str(ev["spot"]), "gross_pnl": str(ev["gross_pnl"]), "net_pnl": str(ev["net_pnl"])})
+
+    fee_exceeds_max_profit = (max_gross_profit is not None and fees_d > ZERO and fees_d >= max_gross_profit)
+    notes = ["理論最大虧損不等於券商保證金，亦不涵蓋提前指派後之裸露風險。"]
+    if fee_exceeds_max_profit:
+        notes.append(f"⚠️ 開平總費用（${q2(fees_d)}）高於或等於理論最大毛利（${q2(max_gross_profit)}），扣費後到期淨利為負或零！")
 
     return {
         "recognized": recognized,
         "is_multi_expiry": False,
         "same_expiry_formula_blocked": False,
+        "calculation_blocked": False,
+        "direction_cashflow_conflict": False,
+        "expired_contract_blocked": False,
+        "is_0dte": is_0dte,
+        "expiry_alerts": expiry_alerts,
         "has_unbounded_profit": has_unbounded_profit,
         "has_unbounded_loss": has_unbounded_loss,
         "max_gross_profit": str(q2(max_gross_profit)) if max_gross_profit is not None else None,
@@ -308,10 +496,72 @@ def compute_payoff(
         "formula_check": formula_check,
         "scenarios": scenarios,
         "curve": curve,
-        "notes": [
-            "理論最大虧損不等於券商保證金，亦不涵蓋提前指派後之裸露風險。",
-        ],
+        "fee_exceeds_max_profit": fee_exceeds_max_profit,
+        "notes": notes,
     }
+
+
+def _compute_debit_rows(
+    D: Decimal,
+    W: Optional[Decimal],
+    N: Decimal,
+    F: Decimal,
+    targets: List[Decimal],
+    include_fees_in_target: bool,
+    tick_size: Optional[Decimal],
+    debit_mode: str,
+) -> List[Dict[str, Any]]:
+    tick_missing = tick_size is None or tick_size <= ZERO
+    rows: List[Dict[str, Any]] = []
+    for p in targets:
+        p_d = d(p)
+        if debit_mode == "COST_ROI":
+            # Mode A: Target Close Credit = D * (1 + Target%)
+            target_gross = D * p_d * N
+            raw_limit = D * (Decimal("1") + p_d)
+        else:
+            # Mode B: Target Close Credit = D + (W - D) * Target%
+            if W is None or W <= D:
+                continue
+            target_gross = (W - D) * p_d * N
+            raw_limit = D + p_d * (W - D)
+
+        if include_fees_in_target:
+            raw_limit = raw_limit + (F / N)
+
+        exceeds_max = (W is not None and W > ZERO and raw_limit > W)
+        reachable = not exceeds_max
+        if not reachable:
+            limit_price = None
+            rounded_note = "此目標無法在標準到期收益範圍內達成"
+        elif tick_missing:
+            limit_price = None
+            rounded_note = "缺少核實價位單位，僅列未取整參考值"
+        else:
+            limit_price = round_to_tick(raw_limit, tick_size, "CEIL")
+            if W is not None and W > ZERO and limit_price > W:
+                reachable = False
+                limit_price = None
+                rounded_note = "此目標無法在標準到期收益範圍內達成"
+            else:
+                rounded_note = f"賣出平倉按價位 {tick_size} 向上取整"
+
+        total_cf = (limit_price * N) if limit_price is not None else None
+        est_net_pnl = ((limit_price - D) * N - F) if limit_price is not None else None
+        rows.append(
+            {
+                "target_pct": str(q2(p_d * Decimal("100"))),
+                "mode": debit_mode,
+                "target_gross_profit": str(q2(target_gross)),
+                "raw_limit_per_share": str(q4(raw_limit)),
+                "limit_price_per_share": str(limit_price) if limit_price is not None else None,
+                "total_close_cashflow": str(q2(total_cf)) if total_cf is not None else None,
+                "est_net_pnl_at_limit": str(q2(est_net_pnl)) if est_net_pnl is not None else None,
+                "reachable": reachable,
+                "rounding_note": rounded_note,
+            }
+        )
+    return rows
 
 
 def compute_take_profit(
@@ -326,28 +576,44 @@ def compute_take_profit(
     tick_size: Optional[Decimal] = Decimal("0.01"),
     width: Optional[Decimal] = None,
     target_net_profit_dollars: Optional[Decimal] = None,
+    debit_mode: str = "MAX_PROFIT_PCT",
+    current_close_price: Optional[Decimal] = None,
+    max_potential_loss: Optional[Decimal] = None,
 ) -> Dict[str, Any]:
-    """Compute take-profit limit prices for Credit / Debit spreads & standard strategies.
-    - Credit: buyback cap = C*(1-p) [- F/N if include_fees], floored to tick_size.
-    - Debit: sell floor = D + p*(W-D) [+ F/N if include_fees], ceiled to tick_size.
-    - Also supports explicit target_net_profit_dollars (e.g. T06: $120 net profit on 2 sets with $4 fees -> 0.38).
+    """Unified Take-Profit Calculator (V2.1).
+    - Credit: Target Close Debit = C * (1 - p) [- F/N if include_fees], floored to tick_size.
+    - Debit Mode A (COST_ROI): Target Close Credit = D * (1 + p) [+ F/N], ceiled to tick_size.
+    - Debit Mode B (MAX_PROFIT_PCT): Target Close Credit = D + (W - D) * p [+ F/N], ceiled to tick_size.
+    - If target exceeds theoretical max expiry profit (raw_limit > W), marks unreachable with explicit warning.
+    - Supports live current close cost / current P&L / remaining max profit summary.
     """
     N = d(multiplier) * d(sets)
     if N <= ZERO:
         raise ValueError("Multiplier * sets must be positive")
     F = d(total_roundtrip_fees)
+    nt = (net_type or "CREDIT").upper()
+    dm = (debit_mode or "MAX_PROFIT_PCT").upper()
+    if dm not in ("MAX_PROFIT_PCT", "COST_ROI"):
+        dm = "MAX_PROFIT_PCT"
+
     targets = target_pcts if target_pcts is not None else [Decimal("0.50"), Decimal("0.60"), Decimal("0.70")]
 
     # Derive width from legs if not explicitly supplied
     opt_legs = [l for l in legs if l.get("asset_class", "OPTION") == "OPTION"]
-    if width is None and len(opt_legs) == 2 and opt_legs[0].get("right") == opt_legs[1].get("right"):
+    if width is None and len(opt_legs) == 2 and opt_legs[0].get("right") == opt_legs[1].get("right") and opt_legs[0].get("side") != opt_legs[1].get("side"):
         width = abs(d(opt_legs[0]["strike"]) - d(opt_legs[1]["strike"]))
+    elif width is None and len(opt_legs) == 4:
+        puts = sorted([d(l["strike"]) for l in opt_legs if l.get("right") == "PUT"])
+        calls = sorted([d(l["strike"]) for l in opt_legs if l.get("right") == "CALL"])
+        if len(puts) == 2 and len(calls) == 2:
+            width = max(puts[1] - puts[0], calls[1] - calls[0])
 
     # Closing leg instructions (NEVER open reverse spread: STO->BTC, BTO->STC)
     closing_legs = []
     for leg in opt_legs:
         orig_side = leg.get("side")
         close_action = "BTC" if orig_side == "SELL" else "STC"
+        close_action_full = "Buy to Close (買回平倉)" if close_action == "BTC" else "Sell to Close (賣出平倉)"
         closing_legs.append(
             {
                 "right": leg.get("right"),
@@ -355,52 +621,85 @@ def compute_take_profit(
                 "expiry": leg.get("expiry"),
                 "ratio": str(leg.get("ratio", 1)),
                 "close_action": close_action,
+                "close_action_full": close_action_full,
                 "label": f"{close_action} {leg.get('strike')}{leg.get('right', '')[:1]}",
             }
         )
 
-    rows: List[Dict[str, Any]] = []
-    # Check unbounded profit on debit single-leg (e.g. Long Call)
-    if net_type == "DEBIT" and (width is None or width <= ZERO):
+    tick_missing = tick_size is None or tick_size <= ZERO
+    entry_d = abs(d(entry_price))
+    cur_d = d_opt(current_close_price)
+
+    def _build_live_summary(max_gross_opt: Optional[Decimal]) -> Dict[str, Any]:
+        entry_cf = (entry_d * N) if nt == "CREDIT" else -(entry_d * N)
+        pot_loss = max_potential_loss
+        if pot_loss is None and width is not None and width > ZERO:
+            pot_loss = ((width - entry_d) * N) if nt == "CREDIT" else (entry_d * N)
+        elif pot_loss is None and nt == "DEBIT":
+            pot_loss = entry_d * N
+
+        if cur_d is None:
+            return {
+                "entry_total_cashflow": str(q2(entry_cf)),
+                "entry_direction": "開倉實收（Net Credit）" if nt == "CREDIT" else "開倉實付（Net Debit）",
+                "current_close_price": None,
+                "current_close_cost": None,
+                "current_gross_pnl": None,
+                "current_net_pnl": None,
+                "current_profit_pct": None,
+                "remaining_max_gross_profit": str(q2(max_gross_opt)) if max_gross_opt is not None else None,
+                "max_potential_loss": str(q2(pot_loss)) if pot_loss is not None else None,
+            }
+        if nt == "CREDIT":
+            close_cost = cur_d * N
+            cur_gross = (entry_d - cur_d) * N
+            cur_net = cur_gross - F
+        else:
+            close_cost = cur_d * N
+            cur_gross = (cur_d - entry_d) * N
+            cur_net = cur_gross - F
+
+        denom = max_gross_opt if (nt == "CREDIT" or dm == "MAX_PROFIT_PCT") else (entry_d * N)
+        cur_pct = q2((cur_gross / denom) * Decimal("100")) if (denom is not None and denom > ZERO) else None
+        rem_max = max(ZERO, max_gross_opt - cur_gross) if max_gross_opt is not None else None
         return {
-            "net_type": net_type,
-            "closing_action": "STC（賣出平倉）",
-            "closing_legs": closing_legs,
-            "tick_size": str(tick_size) if tick_size else None,
-            "unbounded_or_no_width": True,
-            "message": "此結構沒有固定最大毛利（或未提供價差闊度），無法以最大毛利百分比推算止盈價；請改以自訂目標金額或回報倍數計算。",
-            "targets": [],
-            "disclaimer": "限價單不保證成交。",
+            "entry_total_cashflow": str(q2(entry_cf)),
+            "entry_direction": "開倉實收（Net Credit）" if nt == "CREDIT" else "開倉實付（Net Debit）",
+            "current_close_price": str(q2(cur_d)),
+            "current_close_cost": str(q2(close_cost)),
+            "current_gross_pnl": str(q2(cur_gross)),
+            "current_net_pnl": str(q2(cur_net)),
+            "current_profit_pct": str(cur_pct) if cur_pct is not None else None,
+            "remaining_max_gross_profit": str(q2(rem_max)) if rem_max is not None else None,
+            "max_potential_loss": str(q2(pot_loss)) if pot_loss is not None else None,
         }
 
-    if tick_size is None or tick_size <= ZERO:
-        tick_missing = True
-    else:
-        tick_missing = False
-
-    if net_type == "CREDIT":
-        C = abs(d(entry_price))
+    if nt == "CREDIT":
+        C = entry_d
         max_gross = C * N
+        rows: List[Dict[str, Any]] = []
         for p in targets:
-            raw_limit = C * (Decimal("1") - d(p))
+            p_d = d(p)
+            raw_limit = C * (Decimal("1") - p_d)
             if include_fees_in_target:
                 raw_limit = raw_limit - (F / N)
-            reachable = raw_limit >= ZERO
-            if tick_missing:
+            reachable = raw_limit >= ZERO and p_d <= Decimal("1")
+            if not reachable:
+                limit_price = None
+                rounded_note = "此目標無法在標準到期收益範圍內達成（買返上限低於 0）"
+            elif tick_missing:
                 limit_price = None
                 rounded_note = "缺少核實價位單位，僅列未取整參考值"
-            elif not reachable:
-                limit_price = None
-                rounded_note = "不可達（含費後買返上限低於 0）"
             else:
                 limit_price = round_to_tick(raw_limit, tick_size, "FLOOR")
-                rounded_note = f"按價位 {tick_size} 向下取整"
+                rounded_note = f"買回平倉按價位 {tick_size} 向下取整"
             total_cf = -(limit_price * N) if limit_price is not None else None
             est_net_pnl = ((C - limit_price) * N - F) if limit_price is not None else None
             rows.append(
                 {
-                    "target_pct": str(q2(d(p) * Decimal("100"))),
-                    "target_gross_profit": str(q2(max_gross * d(p))),
+                    "target_pct": str(q2(p_d * Decimal("100"))),
+                    "mode": "CREDIT_PCT",
+                    "target_gross_profit": str(q2(max_gross * p_d)),
                     "raw_limit_per_share": str(q4(raw_limit)),
                     "limit_price_per_share": str(limit_price) if limit_price is not None else None,
                     "total_close_cashflow": str(q2(total_cf)) if total_cf is not None else None,
@@ -411,7 +710,6 @@ def compute_take_profit(
             )
         custom_dollar_row = None
         if target_net_profit_dollars is not None:
-            # Want (C - limit) * N - F >= target_net_profit_dollars => limit <= C - (target + F) / N
             raw_lim = C - (d(target_net_profit_dollars) + F) / N
             reachable = raw_lim >= ZERO
             lim = round_to_tick(raw_lim, tick_size, "FLOOR") if (reachable and not tick_missing) else None
@@ -421,71 +719,90 @@ def compute_take_profit(
                 "limit_price_per_share": str(lim) if lim is not None else None,
                 "total_close_cashflow": str(q2(-(lim * N))) if lim is not None else None,
                 "reachable": reachable,
+                "note": "含開平費用扣減後" if reachable else "此目標無法在標準到期收益範圍內達成",
             }
         return {
+            "blocked": False,
             "net_type": "CREDIT",
-            "closing_action": "買返平倉（Net Debit）",
+            "debit_mode": None,
+            "closing_action": "買返平倉（Buy to Close / Net Debit）",
             "closing_legs": closing_legs,
             "tick_size": str(tick_size) if tick_size else None,
             "unbounded_or_no_width": False,
             "targets": rows,
             "custom_net_profit_target": custom_dollar_row,
+            "live_summary": _build_live_summary(max_gross),
             "disclaimer": "限價單不保證成交；平倉先對現有倉位，不會新開反方向倉。",
         }
-    else:
-        D = abs(d(entry_price))
-        W = d(width)
-        max_gross = (W - D) * N
-        for p in targets:
-            raw_limit = D + d(p) * (W - D)
-            if include_fees_in_target:
-                raw_limit = raw_limit + (F / N)
-            reachable = raw_limit <= W
-            if tick_missing:
-                limit_price = None
-                rounded_note = "缺少核實價位單位，僅列未取整參考值"
-            elif not reachable:
-                limit_price = None
-                rounded_note = f"不可達（含費後賣出下限高於價差闊度 {W}）"
-            else:
-                limit_price = round_to_tick(raw_limit, tick_size, "CEIL")
-                rounded_note = f"按價位 {tick_size} 向上取整"
-            total_cf = (limit_price * N) if limit_price is not None else None
-            est_net_pnl = ((limit_price - D) * N - F) if limit_price is not None else None
-            rows.append(
-                {
-                    "target_pct": str(q2(d(p) * Decimal("100"))),
-                    "target_gross_profit": str(q2(max_gross * d(p))),
-                    "raw_limit_per_share": str(q4(raw_limit)),
-                    "limit_price_per_share": str(limit_price) if limit_price is not None else None,
-                    "total_close_cashflow": str(q2(total_cf)) if total_cf is not None else None,
-                    "est_net_pnl_at_limit": str(q2(est_net_pnl)) if est_net_pnl is not None else None,
-                    "reachable": reachable,
-                    "rounding_note": rounded_note,
-                }
-            )
-        custom_dollar_row = None
-        if target_net_profit_dollars is not None:
-            raw_lim = D + (d(target_net_profit_dollars) + F) / N
-            reachable = raw_lim <= W
-            lim = round_to_tick(raw_lim, tick_size, "CEIL") if (reachable and not tick_missing) else None
-            custom_dollar_row = {
-                "target_net_profit": str(q2(target_net_profit_dollars)),
-                "raw_limit_per_share": str(q4(raw_lim)),
-                "limit_price_per_share": str(lim) if lim is not None else None,
-                "total_close_cashflow": str(q2(lim * N)) if lim is not None else None,
-                "reachable": reachable,
-            }
+
+    # DEBIT branch (supports Mode A COST_ROI & Mode B MAX_PROFIT_PCT!)
+    D = entry_d
+    has_width = width is not None and width > ZERO
+    if not has_width and dm == "MAX_PROFIT_PCT":
+        # No fixed width (e.g., Long Call) -> cannot compute % of max expiry profit, but COST_ROI is still computable!
+        roi_rows = _compute_debit_rows(D, None, N, F, targets, include_fees_in_target, tick_size, "COST_ROI")
         return {
+            "blocked": False,
             "net_type": "DEBIT",
-            "closing_action": "賣出平倉（Net Credit）",
+            "debit_mode": "MAX_PROFIT_PCT",
+            "closing_action": "賣出平倉（Sell to Close / Net Credit）",
             "closing_legs": closing_legs,
             "tick_size": str(tick_size) if tick_size else None,
-            "unbounded_or_no_width": False,
-            "targets": rows,
-            "custom_net_profit_target": custom_dollar_row,
-            "disclaimer": "限價單不保證成交；平倉先對現有倉位，不會新開反方向倉。",
+            "unbounded_or_no_width": True,
+            "message": "此結構沒有固定最大毛利（或未提供價差闊度），無法以「到期最大盈利比例」推算止盈價；可切換至「模式 A：按開倉成本回報率」或輸入自訂目標金額。",
+            "targets": [],
+            "debit_modes_comparison": {"COST_ROI": roi_rows, "MAX_PROFIT_PCT": []},
+            "mode_explanation": {
+                "COST_ROI": "模式 A（按開倉成本回報率）：Target = D × (1 + 目標%)，以投入權利金 D 為分母。",
+                "MAX_PROFIT_PCT": "模式 B（按到期最大盈利比例）：Target = D + (W − D) × 目標%，需有固定價差闊度 W。",
+            },
+            "live_summary": _build_live_summary(None),
+            "disclaimer": "限價單不保證成交。",
         }
+
+    W = d(width) if has_width else None
+    max_gross = ((W - D) * N) if W is not None else None
+    rows_max_profit = _compute_debit_rows(D, W, N, F, targets, include_fees_in_target, tick_size, "MAX_PROFIT_PCT") if has_width else []
+    rows_cost_roi = _compute_debit_rows(D, W, N, F, targets, include_fees_in_target, tick_size, "COST_ROI")
+    active_rows = rows_cost_roi if dm == "COST_ROI" else rows_max_profit
+
+    custom_dollar_row = None
+    if target_net_profit_dollars is not None:
+        raw_lim = D + (d(target_net_profit_dollars) + F) / N
+        reachable = (W is None) or (raw_lim <= W)
+        lim = round_to_tick(raw_lim, tick_size, "CEIL") if (reachable and not tick_missing) else None
+        if lim is not None and W is not None and lim > W:
+            reachable = False
+            lim = None
+        custom_dollar_row = {
+            "target_net_profit": str(q2(target_net_profit_dollars)),
+            "raw_limit_per_share": str(q4(raw_lim)),
+            "limit_price_per_share": str(lim) if lim is not None else None,
+            "total_close_cashflow": str(q2(lim * N)) if lim is not None else None,
+            "reachable": reachable,
+            "note": "含開平費用扣減後" if reachable else "此目標無法在標準到期收益範圍內達成",
+        }
+    return {
+        "blocked": False,
+        "net_type": "DEBIT",
+        "debit_mode": dm,
+        "closing_action": "賣出平倉（Sell to Close / Net Credit）",
+        "closing_legs": closing_legs,
+        "tick_size": str(tick_size) if tick_size else None,
+        "unbounded_or_no_width": False,
+        "targets": active_rows,
+        "debit_modes_comparison": {
+            "COST_ROI": rows_cost_roi,
+            "MAX_PROFIT_PCT": rows_max_profit,
+        },
+        "mode_explanation": {
+            "COST_ROI": "模式 A（按開倉成本回報率）：Target = D × (1 + 目標%)，即收回成本再賺成本的指定百分比；若超過價差闊度 W 會標示無法達成。",
+            "MAX_PROFIT_PCT": "模式 B（按到期最大盈利比例）：Target = D + (W − D) × 目標%，即鎖定理論到期最大盈利的指定比例。",
+        },
+        "custom_net_profit_target": custom_dollar_row,
+        "live_summary": _build_live_summary(max_gross),
+        "disclaimer": "限價單不保證成交；平倉先對現有倉位，不會新開反方向倉。",
+    }
 
 
 def _norm_cdf(x: float) -> float:
@@ -493,6 +810,8 @@ def _norm_cdf(x: float) -> float:
 
 
 def _norm_pdf(x: float) -> float:
+    if abs(x) > 38.0:
+        return 0.0
     return math.exp(-0.5 * x * x) / math.sqrt(2.0 * math.pi)
 
 
@@ -506,12 +825,12 @@ def compute_greeks(
     side: str = "BUY",
 ) -> Dict[str, Any]:
     """Compute Black-Scholes Greeks ONLY when all required inputs exist.
-    Never guesses missing inputs; never equates |Delta| with guaranteed win rate.
+    Never guesses missing inputs; handles extreme IV safely without overflow.
     """
     if spot is None or strike is None or dte is None or iv is None or spot <= 0 or strike <= 0 or dte <= 0 or iv <= 0:
         return {
             "available": False,
-            "reason": "缺少完整模型輸入（需齊備正股價、行使價、DTE、IV），系統不作猜測。",
+            "reason": "缺少完整模型輸入（需齊備正股價、行使價、DTE、IV，且須大於 0），系統不作猜測。",
             "delta": None,
             "abs_delta": None,
             "gamma": None,
@@ -524,9 +843,24 @@ def compute_greeks(
     K = float(strike)
     sigma = float(iv)
     r = float(rate or 0.0)
+    warning = None
+    if sigma > 5.0:
+        warning = f"極端 IV 警告（輸入 IV = {sigma}，即 {sigma * 100:.0f}%）：請確認是否把百分比直接填入（例如 22% 應填 0.22）；極端波幅下理論 Greeks 參考價值有限。"
     sqrt_t = math.sqrt(T)
-    d1 = (math.log(S / K) + (r + 0.5 * sigma * sigma) * T) / (sigma * sqrt_t)
-    d2 = d1 - sigma * sqrt_t
+    denom = sigma * sqrt_t
+    if denom <= 1e-12:
+        return {
+            "available": False,
+            "reason": "DTE 或 IV 過小導致模型分母趨近 0，無法穩定估算 Greeks。",
+            "delta": None,
+            "abs_delta": None,
+            "gamma": None,
+            "theta_daily": None,
+            "vega_1pct": None,
+            "rho_1pct": None,
+        }
+    d1 = (math.log(S / K) + (r + 0.5 * sigma * sigma) * T) / denom
+    d2 = d1 - denom
     sign = 1.0 if side.upper() == "BUY" else -1.0
 
     if right.upper() == "CALL":
@@ -538,11 +872,12 @@ def compute_greeks(
         raw_theta = (-(S * _norm_pdf(d1) * sigma) / (2 * sqrt_t) + r * K * math.exp(-r * T) * _norm_cdf(-d2)) / 365.0
         raw_rho = (-K * T * math.exp(-r * T) * _norm_cdf(-d2)) / 100.0
 
-    raw_gamma = _norm_pdf(d1) / (S * sigma * sqrt_t)
+    raw_gamma = _norm_pdf(d1) / (S * denom)
     raw_vega = (S * _norm_pdf(d1) * sqrt_t) / 100.0
 
     return {
         "available": True,
+        "extreme_iv_warning": warning,
         "note": "Black-Scholes 理論估算；Delta 保留持倉方向，條件參考以絕對值顯示，不可將 Delta 當作保證勝率。",
         "delta": round(sign * raw_delta, 4),
         "abs_delta": round(abs(raw_delta), 4),

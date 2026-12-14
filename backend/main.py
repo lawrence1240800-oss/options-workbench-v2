@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+import contextvars
 import json
+import os
+import re
+import secrets
 import sqlite3
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
@@ -19,7 +23,7 @@ from .capital import (
     get_pool_status,
     size_position,
 )
-from .db import DEFAULT_DB_PATH, backup_db, init_db
+from .db import DEFAULT_DB_PATH, WORKSPACE_ID_RE, backup_db, init_db, resolve_workspace_db_path
 from .importer import (
     commit_csv_import,
     export_executions_csv,
@@ -47,7 +51,19 @@ from .ledger import (
     update_broker_metrics,
     upsert_quote,
 )
-from .money import ZERO, current_ny_date, d, d_opt, format_dual_times, format_utc, now_utc, q2
+from .money import (
+    ZERO,
+    current_ny_date,
+    d,
+    d_opt,
+    default_far_expiry_ny,
+    default_future_expiry_ny,
+    format_dual_times,
+    format_utc,
+    is_ny_regular_market_hours,
+    now_utc,
+    q2,
+)
 from .payoff import compute_greeks, compute_payoff, compute_take_profit
 from .reconcile import run_daily_reconciliation
 from .review import get_calendar_and_statements, get_review_analytics
@@ -56,27 +72,78 @@ from .strategies import (
     EXTRA_TEMPLATES,
     STRATEGY_CATALOG,
     compare_intent_vs_actual,
+    evaluate_pre_trade_safety,
     recognize_strategy,
 )
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 FRONTEND_DIR = PROJECT_ROOT / "frontend"
+APP_VERSION = "2.1.0"
+WORKSPACE_COOKIE = "wb_workspace_id"
+CURRENT_WORKSPACE_ID: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("CURRENT_WORKSPACE_ID", default=None)
 
 app = FastAPI(
-    title="Lawrence 期權策略工作台 V2（本機獨立原型）",
-    version="2.0.0",
+    title="Lawrence 期權策略工作台 V2.1",
+    version=APP_VERSION,
 )
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
 
+def _is_multi_user_mode() -> bool:
+    return (
+        os.environ.get("RENDER", "").lower() == "true"
+        or os.environ.get("WORKBENCH_MULTI_USER", "").lower() in ("1", "true", "yes")
+    )
+
+
+@app.middleware("http")
+async def workspace_isolation_middleware(request: Request, call_next):
+    """Per-user/browser isolated SQLite workspace middleware.
+    - On Render / multi-user mode: every visitor without a valid cookie/header receives a fresh 128-bit
+      HttpOnly workspace cookie backed by its own isolated SQLite file so friends NEVER see each other's trades.
+    - In local single-user mode: honors explicit X-Workspace-Id / cookie if sent, otherwise preserves existing data/workbench.db.
+    """
+    raw_ws = request.headers.get("X-Workspace-Id") or request.cookies.get(WORKSPACE_COOKIE)
+    ws_id: Optional[str] = raw_ws if (raw_ws and WORKSPACE_ID_RE.match(raw_ws)) else None
+    created_cookie = False
+    if ws_id is None and _is_multi_user_mode():
+        ws_id = f"ws_{secrets.token_hex(16)}"
+        created_cookie = True
+
+    token = CURRENT_WORKSPACE_ID.set(ws_id)
+    try:
+        response = await call_next(request)
+    finally:
+        CURRENT_WORKSPACE_ID.reset(token)
+
+    if created_cookie and ws_id:
+        is_https = request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https"
+        response.set_cookie(
+            key=WORKSPACE_COOKIE,
+            value=ws_id,
+            httponly=True,
+            samesite="lax",
+            secure=is_https,
+            max_age=60 * 60 * 24 * 365,
+            path="/",
+        )
+    return response
+
+
+def _current_db_path() -> Path:
+    ws_id = CURRENT_WORKSPACE_ID.get()
+    return resolve_workspace_db_path(ws_id)
+
+
 def _conn() -> sqlite3.Connection:
-    conn = init_db()
+    conn = init_db(_current_db_path())
     ensure_initial_accounts(conn)
     return conn
 
@@ -218,11 +285,24 @@ class OrderCheckReq(BaseModel):
     tick_size: Optional[str] = "0.01"
     include_fees_in_tp: bool = False
     custom_tp_pct: Optional[str] = None
+    target_pcts: Optional[List[str]] = None
+    debit_mode: str = "MAX_PROFIT_PCT"
+    current_close_price: Optional[str] = None
+    spot_price: Optional[str] = None
+    price_source: str = "MID"
+    mode: str = "NEW_TRADE"
+    settlement_session: Optional[str] = None
     target_net_profit_dollars: Optional[str] = None
     verified_cash: Optional[str] = None
     verified_stock_shares: Optional[str] = None
     far_leg_assumption: Optional[Dict[str, Any]] = None
     greeks_input: Optional[Dict[str, Any]] = None
+
+
+class OcrTextParseReq(BaseModel):
+    raw_text: str
+    broker_hint: str = "AUTO"
+    is_after_hours: Optional[bool] = None
 
 
 class PositionSizeReq(BaseModel):
@@ -295,12 +375,44 @@ class ReviewUpsertReq(BaseModel):
 @app.get("/api/health")
 def health():
     now = format_utc(now_utc())
+    today_ny = current_ny_date()
     return {
         "status": "ok",
-        "app": "Lawrence 期權策略工作台 V2（本機獨立原型｜未接入遠端原版）",
+        "version": APP_VERSION,
+        "app": "Lawrence 期權策略工作台 V2.1",
         "times": format_dual_times(now),
+        "today_ny": today_ny,
+        "default_expiry_ny": default_future_expiry_ny(32, today_ny),
+        "default_far_expiry_ny": default_far_expiry_ny(380, today_ny),
+        "is_ny_market_open": is_ny_regular_market_hours(),
         "offline_capable": True,
         "live_broker_execution": False,
+        "multi_user_isolated": True,
+    }
+
+
+@app.get("/api/security/status")
+def security_status():
+    ws_id = CURRENT_WORKSPACE_ID.get()
+    masked = f"{ws_id[:6]}...{ws_id[-4:]}" if ws_id and len(ws_id) > 10 else ("local_default" if not ws_id else ws_id)
+    is_render = os.environ.get("RENDER", "").lower() == "true"
+    return {
+        "version": APP_VERSION,
+        "isolation_mode": "MULTI_USER_WORKSPACE" if (_is_multi_user_mode() or ws_id) else "LOCAL_SINGLE_USER",
+        "workspace_id_masked": masked,
+        "multi_user_isolated": True,
+        "demo_paper_live_separated": True,
+        "friends_cannot_see_your_trades": True,
+        "third_party_api_keys_exposed": False,
+        "live_broker_execution": False,
+        "render_ephemeral_filesystem": is_render,
+        "storage_architecture": {
+            "database": "每名瀏覽器使用者獨立 SQLite 檔案（data/workspaces/<ws_id>.db）；本機單人模式保留 data/workbench.db",
+            "localStorage": "僅存介面偏好（簡易模式／教學提示）及本機加密/版本化自動備份快照（用於 Render 重啟後一鍵還原）",
+            "indexedDB": "未使用",
+            "render_restart_impact": "Render 免費版重啟或重新部署會清空伺服器本機檔案系統；請配合 JSON 備份下載與本機瀏覽器自動快照一鍵還原。",
+        },
+        "backup_restore_supported": True,
     }
 
 
@@ -800,6 +912,7 @@ def api_order_check(req: OrderCheckReq):
         mult_d = d(req.multiplier)
         price_d = d(req.price)
         fees_d = d(req.total_fees)
+        allow_expired = (req.mode or "NEW_TRADE").upper() == "HISTORICAL_REVIEW"
         payoff = compute_payoff(
             legs=req.legs,
             net_option_price=price_d,
@@ -809,14 +922,80 @@ def api_order_check(req: OrderCheckReq):
             verified_cash=d_opt(req.verified_cash),
             verified_stock_shares=d_opt(req.verified_stock_shares),
             far_leg_assumption=req.far_leg_assumption,
+            allow_expired=allow_expired,
+            settlement_session=req.settlement_session,
         )
-        intent_check = compare_intent_vs_actual(req.intended_strategy, payoff["recognized"], req.net_type)
-        targets = [Decimal("0.50"), Decimal("0.60"), Decimal("0.70")]
+        intent_check = compare_intent_vs_actual(
+            req.intended_strategy,
+            payoff["recognized"],
+            req.net_type,
+            legs=req.legs,
+        )
+        safety = evaluate_pre_trade_safety(
+            recognized=payoff["recognized"],
+            intent_check=intent_check,
+            payoff=payoff,
+            legs=req.legs,
+            net_type=req.net_type,
+            price=price_d,
+            sets=sets_d,
+            multiplier=mult_d,
+            total_fees=fees_d,
+            spot_price=d_opt(req.spot_price),
+            price_source=req.price_source,
+        )
+
+        is_blocked = bool(payoff.get("calculation_blocked")) or bool(intent_check.get("block_calculation"))
+        if is_blocked:
+            # BUG 01 / P0 HARD STOP: Do NOT output max profit, max loss, breakevens, profit targets, chart, or executable close prices!
+            return {
+                "version": APP_VERSION,
+                "is_simulation": True,
+                "calculation_blocked": True,
+                "simulation_banner": "🛑 核對未通過：已停止輸出損益、打和點、止賺價及盈虧圖",
+                "quote_clarification": {
+                    "per_share_quote": str(price_d),
+                    "per_set_amount": None,
+                    "total_order_amount": None,
+                    "direction": "開倉收錢（Net Credit）" if req.net_type.upper() == "CREDIT" else "開倉畀錢（Net Debit）",
+                },
+                "intent_check": intent_check,
+                "safety": safety,
+                "payoff": payoff,
+                "take_profit": {
+                    "blocked": True,
+                    "reason": intent_check.get("alert") or payoff.get("block_reason") or "方向矛盾或輸入無效，已停止輸出可執行平倉價格。",
+                    "targets": [],
+                    "closing_legs": [],
+                    "disclaimer": "請先修正上方紅色警告項目再重新計算。",
+                },
+                "greeks": None,
+            }
+
+        # Parse requested target percentages (supports 25%, 30%, 50%, 60%, 70%, 80%, 90%, custom)
+        if req.target_pcts:
+            targets: List[Decimal] = []
+            for raw_p in req.target_pcts:
+                pv = d(raw_p)
+                if pv > Decimal("1"):
+                    pv = pv / Decimal("100")
+                if pv > ZERO and pv not in targets:
+                    targets.append(pv)
+        else:
+            targets = [
+                Decimal("0.25"),
+                Decimal("0.30"),
+                Decimal("0.50"),
+                Decimal("0.60"),
+                Decimal("0.70"),
+                Decimal("0.80"),
+                Decimal("0.90"),
+            ]
         if req.custom_tp_pct:
             cp = d(req.custom_tp_pct)
             if cp > Decimal("1"):
                 cp = cp / Decimal("100")
-            if cp not in targets:
+            if cp > ZERO and cp not in targets:
                 targets.append(cp)
 
         tp = compute_take_profit(
@@ -830,6 +1009,9 @@ def api_order_check(req: OrderCheckReq):
             include_fees_in_target=req.include_fees_in_tp,
             tick_size=d_opt(req.tick_size),
             target_net_profit_dollars=d_opt(req.target_net_profit_dollars),
+            debit_mode=req.debit_mode,
+            current_close_price=d_opt(req.current_close_price),
+            max_potential_loss=d_opt(payoff.get("max_gross_loss")),
         )
         greeks = None
         if req.greeks_input:
@@ -846,7 +1028,9 @@ def api_order_check(req: OrderCheckReq):
         per_set_amt = q2(price_d * mult_d)
         total_amt = q2(price_d * mult_d * sets_d)
         return {
+            "version": APP_VERSION,
             "is_simulation": True,
+            "calculation_blocked": False,
             "simulation_banner": "測算預覽（未成交，絕不自動落真倉）",
             "quote_clarification": {
                 "per_share_quote": str(price_d),
@@ -855,12 +1039,100 @@ def api_order_check(req: OrderCheckReq):
                 "direction": "開倉收錢（Net Credit）" if req.net_type.upper() == "CREDIT" else "開倉畀錢（Net Debit）",
             },
             "intent_check": intent_check,
+            "safety": safety,
             "payoff": payoff,
             "take_profit": tp,
             "greeks": greeks,
         }
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/ocr/parse-text")
+def api_ocr_parse_text(req: OcrTextParseReq):
+    """Local-only IBKR / Futu screenshot text parser (zero third-party API calls).
+    Leaves uncertain fields blank (None) — NEVER fabricates numbers.
+    """
+    text = (req.raw_text or "").strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="請貼上本機 OCR 文字或券商摘要文字")
+
+    # Strip potential account numbers / sensitive IDs before returning preview
+    redacted = re.sub(r"\b[UD]\d{6,10}\b", "[已遮罩帳號]", text)
+    upper = text.upper()
+
+    # Extract fields conservatively; leave None if uncertain
+    sym_m = re.search(r"\b([A-Z]{1,5})\s+(?:20\d{2}[-/]\d{2}[-/]\d{2}|\d{2}[A-Z]{3}\d{2}|(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)\s*\d{1,2})", upper)
+    symbol = sym_m.group(1) if sym_m else None
+
+    exp_iso = None
+    iso_m = re.search(r"\b(20\d{2})[-/](\d{2})[-/](\d{2})\b", text)
+    if iso_m:
+        exp_iso = f"{iso_m.group(1)}-{iso_m.group(2)}-{iso_m.group(3)}"
+    else:
+        mon_map = {"JAN": "01", "FEB": "02", "MAR": "03", "APR": "04", "MAY": "05", "JUN": "06", "JUL": "07", "AUG": "08", "SEP": "09", "OCT": "10", "NOV": "11", "DEC": "12"}
+        ib_m = re.search(r"\b(\d{1,2})\s*(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)\s*'?(\d{2,4})\b", upper)
+        if ib_m:
+            day = ib_m.group(1).zfill(2)
+            mon = mon_map[ib_m.group(2)]
+            yr = ib_m.group(3)
+            yr = f"20{yr}" if len(yr) == 2 else yr
+            exp_iso = f"{yr}-{mon}-{day}"
+
+    strike_m = re.search(r"\b(\d{1,5}(?:\.\d{1,2})?)\s*(PUT|CALL|P|C)\b", upper)
+    strike = strike_m.group(1) if strike_m else None
+    right = None
+    if strike_m:
+        right = "PUT" if strike_m.group(2) in ("PUT", "P") else "CALL"
+    elif "PUT" in upper or "認沽" in text:
+        right = "PUT"
+    elif "CALL" in upper or "認購" in text:
+        right = "CALL"
+
+    side = None
+    if re.search(r"\b(SELL|STO|SHORT)\b|賣出|沽出", text, re.IGNORECASE):
+        side = "SELL"
+    elif re.search(r"\b(BUY|BTO|LONG)\b|買入", text, re.IGNORECASE):
+        side = "BUY"
+
+    net_type = None
+    if re.search(r"\bCREDIT\b|淨收|收錢", text, re.IGNORECASE):
+        net_type = "CREDIT"
+    elif re.search(r"\bDEBIT\b|淨付|畀錢", text, re.IGNORECASE):
+        net_type = "DEBIT"
+
+    qty_m = re.search(r"(?:QTY|QUANTITY|數量|張數)[:：\s]*([+-]?\d+)", text, re.IGNORECASE)
+    quantity = str(abs(int(qty_m.group(1)))) if qty_m else None
+
+    avg_m = re.search(r"(?:AVG|AVERAGE|均價|成交價|PRICE|價格|NET)[:：\s]*\$?(\d+(?:\.\d{1,4})?)", text, re.IGNORECASE)
+    avg_price = avg_m.group(1) if avg_m else None
+
+    bid_m = re.search(r"(?:BID|買價)[:：\s]*\$?(\d+(?:\.\d{1,4})?)", text, re.IGNORECASE)
+    ask_m = re.search(r"(?:ASK|賣價)[:：\s]*\$?(\d+(?:\.\d{1,4})?)", text, re.IGNORECASE)
+    mult_m = re.search(r"(?:MULT|MULTIPLIER|乘數)[:：\s]*(\d+)", text, re.IGNORECASE)
+
+    after_hours = req.is_after_hours if req.is_after_hours is not None else (not is_ny_regular_market_hours())
+    return {
+        "local_only": True,
+        "requires_manual_verification": True,
+        "after_hours_flag": after_hours,
+        "quote_status_label": "收市報價／非即時行情" if after_hours else "截圖參考價（非即時自動報價，請核對實時 Bid/Ask）",
+        "redacted_preview": redacted,
+        "fields": {
+            "symbol": symbol,
+            "expiry": exp_iso,
+            "strike": strike,
+            "right": right,
+            "side": side,
+            "quantity": quantity,
+            "average_price": avg_price,
+            "bid": bid_m.group(1) if bid_m else None,
+            "ask": ask_m.group(1) if ask_m else None,
+            "net_type": net_type,
+            "multiplier": mult_m.group(1) if mult_m else None,
+        },
+        "privacy_note": "所有解析均於本機完成，絕不會將截圖、帳號或財務資料傳送至第三方服務；無法確認的欄位已留空，絕不編造數字。",
+    }
 
 
 @app.get("/api/strategies/coverage")
@@ -1085,7 +1357,7 @@ def api_export_json():
 
 @app.post("/api/backup")
 def api_manual_backup():
-    path = backup_db(label="manual")
+    path = backup_db(_current_db_path(), label="manual")
     return {"backup_path": str(path) if path else None}
 
 

@@ -1,5 +1,5 @@
 import { api, closeModal, downloadTextFile, esc, fmtUsd, openModal, pnlClass, showToast } from './api.js';
-import { getDefaultExpiryNy, initOrderCheck, loadStrategyIntoOrderCheck } from './order_check.js';
+import { clearOrderCheckVerification, getDefaultExpiryNy, initOrderCheck, loadStrategyIntoOrderCheck, runOrderCheck } from './order_check.js';
 
 const LOCAL_AUTOSAVE_KEY = 'wb_local_autosave_v2_1';
 
@@ -149,7 +149,9 @@ function bindGlobalControls() {
   document.getElementById('selAccount').addEventListener('change', async (e) => {
     state.accountId = e.target.value;
     state.poolId = '';
+    clearOrderCheckVerification('戶口已切換');
     await refreshAllViews();
+    runOrderCheck();
   });
   document.getElementById('selPool').addEventListener('change', async (e) => {
     state.poolId = e.target.value;
@@ -178,7 +180,7 @@ async function refreshHealth() {
   const h = await api('/api/health');
   state.health = h;
   document.getElementById('clockBar').textContent =
-    `紐約時間：${h.times.ny} ｜ Las Vegas：${h.times.las_vegas} ｜ V${h.version || '2.1.0'}（多用戶空間隔離｜無自動下單）`;
+    `紐約時間：${h.times.ny} ｜ Las Vegas：${h.times.las_vegas} ｜ V${h.version || '2.2.0'}（多用戶空間隔離｜無自動下單）`;
 }
 
 async function loadSecurityStatus() {
@@ -929,7 +931,7 @@ async function loadStrategiesAndRules() {
 
   if (!window._ocInited) {
     window._ocInited = true;
-    initOrderCheck(state.strategies, (prefill) => openNewTradeModal(prefill), state.health);
+    initOrderCheck(state.strategies, (prefill) => openNewTradeModal(prefill), state.health, () => state.accountId);
   }
 
   document.getElementById('strategyCoverageList').innerHTML = data.strategies.map((s) => `

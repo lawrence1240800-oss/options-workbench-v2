@@ -1,0 +1,983 @@
+from __future__ import annotations
+
+import re
+from decimal import Decimal
+from typing import Any, Dict, List, Optional
+
+from .money import ZERO, d, q2
+
+# Official Tutor Excel Grid (《期權終極指南-導師版本.xlsx》工作表1, 13 cells, D10 split into S12 & S13)
+STRATEGY_CATALOG: List[Dict[str, Any]] = [
+    {
+        "id": "S01",
+        "excel_cell": "C3",
+        "name_zh": "Long Call 買入認購",
+        "name_en": "Long Call",
+        "category": "上升趨勢｜快速上升／長期上升",
+        "cashflow_type": "DEBIT",
+        "iv_hint": "IV 低適用",
+        "risk_summary": "有限風險（最大虧損為已付權利金＋費用），上行理論無上限",
+        "reserve_rule": "未平倉淨支出（已付費用另列不重扣）",
+        "test_ids": ["T13", "S01-OK", "S01-ERR"],
+        "is_tutor_grid": True,
+        "default_legs": [
+            {"asset_class": "OPTION", "right": "CALL", "side": "BUY", "open_action": "BTO", "strike": "100", "ratio": "1", "multiplier": "100"}
+        ],
+    },
+    {
+        "id": "S02",
+        "excel_cell": "C4",
+        "name_zh": "Cash-Secured Put 現金擔保賣 Put",
+        "name_en": "Cash-Secured Put",
+        "category": "上升趨勢｜溫和上升／不跌穿",
+        "cashflow_type": "CREDIT",
+        "iv_hint": "IV 高適用",
+        "risk_summary": "需核實接貨現金（行使價 × 乘數 × 張數）；跌至零最大虧損為接貨額減淨權利金。未核實現金記作 Short Put",
+        "reserve_rule": "行使價 × 乘數 × 張數（接貨預留）",
+        "test_ids": ["T08", "S02-OK", "S02-ERR"],
+        "is_tutor_grid": True,
+        "default_legs": [
+            {"asset_class": "OPTION", "right": "PUT", "side": "SELL", "open_action": "STO", "strike": "100", "ratio": "1", "multiplier": "100"}
+        ],
+    },
+    {
+        "id": "S03",
+        "excel_cell": "D4",
+        "name_zh": "Bull Call Spread 牛市看漲價差",
+        "name_en": "Bull Call Spread",
+        "category": "上升趨勢｜溫和上升（空間有限）",
+        "cashflow_type": "DEBIT",
+        "iv_hint": "IV 中適用",
+        "risk_summary": "買低 Call、賣高 Call，淨付權利金。最大毛利 (W−D)×N，最大虧損 D×N",
+        "reserve_rule": "未平倉淨支出 D×N",
+        "test_ids": ["T13", "S03-OK", "S03-ERR"],
+        "is_tutor_grid": True,
+        "default_legs": [
+            {"asset_class": "OPTION", "right": "CALL", "side": "BUY", "open_action": "BTO", "strike": "100", "ratio": "1", "multiplier": "100"},
+            {"asset_class": "OPTION", "right": "CALL", "side": "SELL", "open_action": "STO", "strike": "105", "ratio": "1", "multiplier": "100"},
+        ],
+    },
+    {
+        "id": "S04",
+        "excel_cell": "E4",
+        "name_zh": "Bull Put Spread 牛市看跌價差",
+        "name_en": "Bull Put Spread",
+        "category": "上升趨勢｜溫和上升／不跌穿（懶人版／進階版共用）",
+        "cashflow_type": "CREDIT",
+        "iv_hint": "IV 高適用",
+        "risk_summary": "賣高 Put、買低 Put，淨收權利金。保守預留完整闊度 W×N；最大虧損 (W−C)×N",
+        "reserve_rule": "完整闊度 × 乘數 × 剩餘組數（不扣權利金）",
+        "test_ids": ["T01", "T02", "T03", "T04", "T05", "T06", "T17", "S04-OK", "S04-ERR"],
+        "is_tutor_grid": True,
+        "default_legs": [
+            {"asset_class": "OPTION", "right": "PUT", "side": "SELL", "open_action": "STO", "strike": "100", "ratio": "1", "multiplier": "100"},
+            {"asset_class": "OPTION", "right": "PUT", "side": "BUY", "open_action": "BTO", "strike": "95", "ratio": "1", "multiplier": "100"},
+        ],
+    },
+    {
+        "id": "S05",
+        "excel_cell": "D5",
+        "name_zh": "Call Diagonal／課堂 PMCC 對角價差",
+        "name_en": "Call Diagonal / PMCC",
+        "category": "上升趨勢｜穩定上升放大回報（優質長牛股）",
+        "cashflow_type": "DEBIT",
+        "iv_hint": "IV 中適用",
+        "risk_summary": "買遠期 LEAPS Call、賣較近期不同行使價 Call；分開管理兩到期日、短腿 Roll 及遠期腿剩餘價值，不可當持有正股",
+        "reserve_rule": "跨期組合：列遠期腿成本與短腿風險缺口，不硬套同到期公式",
+        "test_ids": ["T16", "S05-OK", "S05-ERR"],
+        "is_tutor_grid": True,
+        "default_legs": [
+            {"asset_class": "OPTION", "right": "CALL", "side": "BUY", "open_action": "BTO", "strike": "80", "ratio": "1", "multiplier": "100", "expiry_role": "FAR"},
+            {"asset_class": "OPTION", "right": "CALL", "side": "SELL", "open_action": "STO", "strike": "110", "ratio": "1", "multiplier": "100", "expiry_role": "NEAR"},
+        ],
+    },
+    {
+        "id": "S06",
+        "excel_cell": "C6",
+        "name_zh": "Long Put 買入認沽",
+        "name_en": "Long Put",
+        "category": "下跌趨勢｜快速下跌／長期下跌",
+        "cashflow_type": "DEBIT",
+        "iv_hint": "IV 低適用",
+        "risk_summary": "付費看跌；正股跌至零有最大毛利 (K−D)×N（並非無限）",
+        "reserve_rule": "未平倉淨支出",
+        "test_ids": ["T12", "S06-OK", "S06-ERR"],
+        "is_tutor_grid": True,
+        "default_legs": [
+            {"asset_class": "OPTION", "right": "PUT", "side": "BUY", "open_action": "BTO", "strike": "100", "ratio": "1", "multiplier": "100"}
+        ],
+    },
+    {
+        "id": "S07",
+        "excel_cell": "C7",
+        "name_zh": "Short Call 賣出認購（教材別名 Cash-Secured Call）",
+        "name_en": "Short Call (Alias: Cash-Secured Call)",
+        "category": "下跌趨勢｜溫和下跌／升不穿",
+        "cashflow_type": "CREDIT",
+        "iv_hint": "IV 高適用",
+        "risk_summary": "不因帳戶有現金就當作 Covered Call；無足量可交正股時上行損失無上限，必須核對券商保證金",
+        "reserve_rule": "裸賣上行無限風險：標示風險缺口並要求核對券商保證金",
+        "test_ids": ["T10", "S07-OK", "S07-ERR"],
+        "is_tutor_grid": True,
+        "default_legs": [
+            {"asset_class": "OPTION", "right": "CALL", "side": "SELL", "open_action": "STO", "strike": "105", "ratio": "1", "multiplier": "100"}
+        ],
+    },
+    {
+        "id": "S08",
+        "excel_cell": "D7",
+        "name_zh": "Bear Put Spread 熊市看跌價差",
+        "name_en": "Bear Put Spread",
+        "category": "下跌趨勢｜溫和下跌（空間有限）",
+        "cashflow_type": "DEBIT",
+        "iv_hint": "IV 中適用",
+        "risk_summary": "買高 Put、賣低 Put，淨付權利金（與 Bull Put 方向相反）",
+        "reserve_rule": "未平倉淨支出 D×N",
+        "test_ids": ["T05", "S08-OK", "S08-ERR"],
+        "is_tutor_grid": True,
+        "default_legs": [
+            {"asset_class": "OPTION", "right": "PUT", "side": "BUY", "open_action": "BTO", "strike": "100", "ratio": "1", "multiplier": "100"},
+            {"asset_class": "OPTION", "right": "PUT", "side": "SELL", "open_action": "STO", "strike": "95", "ratio": "1", "multiplier": "100"},
+        ],
+    },
+    {
+        "id": "S09",
+        "excel_cell": "E7",
+        "name_zh": "Bear Call Spread 熊市看漲價差",
+        "name_en": "Bear Call Spread",
+        "category": "下跌趨勢｜溫和下跌／跌勢應對",
+        "cashflow_type": "CREDIT",
+        "iv_hint": "IV 高適用",
+        "risk_summary": "賣低 Call、買高 Call，淨收權利金。保守預留完整闊度 W×N；最大虧損 (W−C)×N",
+        "reserve_rule": "完整闊度 × 乘數 × 剩餘組數（不扣權利金）",
+        "test_ids": ["T13", "S09-OK", "S09-ERR"],
+        "is_tutor_grid": True,
+        "default_legs": [
+            {"asset_class": "OPTION", "right": "CALL", "side": "SELL", "open_action": "STO", "strike": "100", "ratio": "1", "multiplier": "100"},
+            {"asset_class": "OPTION", "right": "CALL", "side": "BUY", "open_action": "BTO", "strike": "105", "ratio": "1", "multiplier": "100"},
+        ],
+    },
+    {
+        "id": "S10",
+        "excel_cell": "F8",
+        "name_zh": "Iron Condor 收款鐵鷹",
+        "name_en": "Iron Condor",
+        "category": "橫行／中性｜橫行區間",
+        "cashflow_type": "CREDIT",
+        "iv_hint": "IV 高適用",
+        "risk_summary": "由低至高買 Put、賣 Put、賣 Call、買 Call；淨收只計一次，不等翼按較闊一邊預留及計算最壞虧損",
+        "reserve_rule": "較闊一邊闊度 × 乘數 × 剩餘組數（同到期完整鐵鷹）",
+        "test_ids": ["T07", "S10-OK", "S10-ERR"],
+        "is_tutor_grid": True,
+        "default_legs": [
+            {"asset_class": "OPTION", "right": "PUT", "side": "BUY", "open_action": "BTO", "strike": "90", "ratio": "1", "multiplier": "100"},
+            {"asset_class": "OPTION", "right": "PUT", "side": "SELL", "open_action": "STO", "strike": "95", "ratio": "1", "multiplier": "100"},
+            {"asset_class": "OPTION", "right": "CALL", "side": "SELL", "open_action": "STO", "strike": "105", "ratio": "1", "multiplier": "100"},
+            {"asset_class": "OPTION", "right": "CALL", "side": "BUY", "open_action": "BTO", "strike": "110", "ratio": "1", "multiplier": "100"},
+        ],
+    },
+    {
+        "id": "S11",
+        "excel_cell": "D9",
+        "name_zh": "Long Straddle 馬鞍式組合",
+        "name_en": "Long Straddle",
+        "category": "橫行／中性｜行情波動爆邊",
+        "cashflow_type": "DEBIT",
+        "iv_hint": "IV 低適用",
+        "risk_summary": "同行使價同到期買 Call 與買 Put，合計兩份成本，雙向打和 K±D，中間最大損失為兩份權利金總和",
+        "reserve_rule": "未平倉淨支出（Call＋Put 總權利金）",
+        "test_ids": ["T11", "S11-OK", "S11-ERR"],
+        "is_tutor_grid": True,
+        "default_legs": [
+            {"asset_class": "OPTION", "right": "CALL", "side": "BUY", "open_action": "BTO", "strike": "100", "ratio": "1", "multiplier": "100"},
+            {"asset_class": "OPTION", "right": "PUT", "side": "BUY", "open_action": "BTO", "strike": "100", "ratio": "1", "multiplier": "100"},
+        ],
+    },
+    {
+        "id": "S12",
+        "excel_cell": "D10 上半",
+        "name_zh": "Protective Put 保護性認沽",
+        "name_en": "Protective Put",
+        "category": "緩衝風險｜持股保護",
+        "cashflow_type": "DEBIT",
+        "iv_hint": "持股避險",
+        "risk_summary": "持有正股＋買入 Put；計算保護底線、未保護股數及總成本（跌穿／區間／升穿三情境）",
+        "reserve_rule": "持股成本記一次＋疊加保護性 Put 支出",
+        "test_ids": ["T12", "S12-OK", "S12-ERR"],
+        "is_tutor_grid": True,
+        "default_legs": [
+            {"asset_class": "STOCK", "right": "STOCK", "side": "BUY", "open_action": "BUY", "strike": "100", "ratio": "100", "multiplier": "1"},
+            {"asset_class": "OPTION", "right": "PUT", "side": "BUY", "open_action": "BTO", "strike": "95", "ratio": "1", "multiplier": "100"},
+        ],
+    },
+    {
+        "id": "S13",
+        "excel_cell": "D10 下半",
+        "name_zh": "Long Collar 領口策略",
+        "name_en": "Long Collar",
+        "category": "緩衝風險｜持股鎖定上下區間",
+        "cashflow_type": "DEBIT",
+        "iv_hint": "持股避險減費",
+        "risk_summary": "持有正股＋買低 Put＋賣高 Call；列出保護下限、上行封頂、交貨義務及淨保費",
+        "reserve_rule": "持股成本記一次＋疊加淨保護支出（Covered Call 鎖定股數不重扣本金）",
+        "test_ids": ["T11", "S13-OK", "S13-ERR"],
+        "is_tutor_grid": True,
+        "default_legs": [
+            {"asset_class": "STOCK", "right": "STOCK", "side": "BUY", "open_action": "BUY", "strike": "100", "ratio": "100", "multiplier": "1"},
+            {"asset_class": "OPTION", "right": "PUT", "side": "BUY", "open_action": "BTO", "strike": "95", "ratio": "1", "multiplier": "100"},
+            {"asset_class": "OPTION", "right": "CALL", "side": "SELL", "open_action": "STO", "strike": "110", "ratio": "1", "multiplier": "100"},
+        ],
+    },
+    {
+        "id": "S14",
+        "excel_cell": "F10",
+        "name_zh": "Wheel 滾輪／輪盤策略",
+        "name_en": "Wheel Strategy",
+        "category": "緩衝風險｜低位吸納＋收租循環",
+        "cashflow_type": "CREDIT",
+        "iv_hint": "IV 中高適用",
+        "risk_summary": "現金擔保 Put → 到期／買返／被指派接貨 → 持股 → Covered Call → 留股／被指派交貨；逐段與整輪對帳，權利金只計一次",
+        "reserve_rule": "Put 階段預留接貨額；接貨後解除 Put 預留並記持股成本，Covered Call 鎖定股數不重扣",
+        "test_ids": ["T08", "S14-OK", "S14-ERR"],
+        "is_tutor_grid": True,
+        "default_legs": [
+            {"asset_class": "OPTION", "right": "PUT", "side": "SELL", "open_action": "STO", "strike": "100", "ratio": "1", "multiplier": "100"}
+        ],
+    },
+]
+
+# Supplementary / Personal Templates (Explicitly marked NOT part of the 14 Tutor Grid cells)
+EXTRA_TEMPLATES: List[Dict[str, Any]] = [
+    {
+        "id": "L7_COVERED_CALL",
+        "excel_cell": "L7 獨立入口（非主表重計）",
+        "name_zh": "Covered Call 備兌認購",
+        "name_en": "Covered Call",
+        "category": "L7 課堂獨立入口",
+        "cashflow_type": "CREDIT",
+        "iv_hint": "持有足夠正股（每張 100 股）",
+        "risk_summary": "鎖定相應可交股數，不重扣股票本金；須核對是否會令持股低於底線（如保留 100 股 TQQQ）",
+        "reserve_rule": "持股成本記一次；超賣部分標記裸 Call 上行無限風險",
+        "test_ids": ["T08", "T10"],
+        "is_tutor_grid": False,
+        "default_legs": [
+            {"asset_class": "STOCK", "right": "STOCK", "side": "BUY", "open_action": "BUY", "strike": "100", "ratio": "100", "multiplier": "1"},
+            {"asset_class": "OPTION", "right": "CALL", "side": "SELL", "open_action": "STO", "strike": "105", "ratio": "1", "multiplier": "100"},
+        ],
+    },
+    {
+        "id": "PERSONAL_MC_2_1",
+        "excel_cell": "個人範本（未核實為導師統一定義）",
+        "name_zh": "麥記全餐（個人 2:1 範本）",
+        "name_en": "Personal 2:1 Combo (2 Short Put + 1 Short Call)",
+        "category": "個人策略範本",
+        "cashflow_type": "CREDIT",
+        "iv_hint": "個案參考：NVDA 2 張 Short Put + 1 張 Short Call @ 155（日期／報價／持股／費用不預填）",
+        "risk_summary": "持股不足時 Short Call 屬裸賣上行損失無上限；兩張 Put 獨立計接貨責任（200 股 = $31,000），不可假設將來接貨覆蓋現有 Short Call",
+        "reserve_rule": "Put 接貨額與裸 Call 風險缺口獨立列示，須核對券商保證金",
+        "test_ids": ["T10"],
+        "is_tutor_grid": False,
+        "default_symbol": "NVDA",
+        "default_legs": [
+            {"asset_class": "OPTION", "right": "PUT", "side": "SELL", "open_action": "STO", "strike": "155", "ratio": "2", "multiplier": "100"},
+            {"asset_class": "OPTION", "right": "CALL", "side": "SELL", "open_action": "STO", "strike": "155", "ratio": "1", "multiplier": "100"},
+        ],
+    },
+    {
+        "id": "EXTRA_CALENDAR",
+        "excel_cell": "額外補充（非導師 Excel 主表）",
+        "name_zh": "Calendar Spread 日曆價差（額外補充）",
+        "name_en": "Calendar Spread (Extra Supplement)",
+        "category": "額外補充跨期範本",
+        "cashflow_type": "DEBIT",
+        "iv_hint": "同行使價、同類型、不同到期日",
+        "risk_summary": "須列出近月到期時遠月剩餘價值假設、波幅與日期；缺資料只顯示可核實項目，不硬套同到期損益",
+        "reserve_rule": "跨期組合：按淨支出及遠近月獨立風險標註",
+        "test_ids": ["T16"],
+        "is_tutor_grid": False,
+        "default_legs": [
+            {"asset_class": "OPTION", "right": "CALL", "side": "BUY", "open_action": "BTO", "strike": "100", "ratio": "1", "multiplier": "100", "expiry_role": "FAR"},
+            {"asset_class": "OPTION", "right": "CALL", "side": "SELL", "open_action": "STO", "strike": "100", "ratio": "1", "multiplier": "100", "expiry_role": "NEAR"},
+        ],
+    },
+]
+
+STRATEGY_BY_ID: Dict[str, Dict[str, Any]] = {s["id"]: s for s in STRATEGY_CATALOG + EXTRA_TEMPLATES}
+
+# L1-L8 Classroom Rule Cards (Hints only, NOT automated trading signals)
+DEFAULT_RULE_CARDS: List[Dict[str, Any]] = [
+    {
+        "id": "RULE_L1",
+        "lesson_code": "L1",
+        "title": "L1 四式基礎與價差 Delta 參考（第 6、17–18 頁）",
+        "version": "L1-v2.0",
+        "source_ref": "L1 第 6、17–18 頁＋原表版本",
+        "class_defaults": {
+            "single_leg_long_delta_abs": "0.50–0.70",
+            "debit_spread_long_delta_abs": "0.50–0.70",
+            "debit_spread_short_delta_abs": "0.20–0.30",
+            "credit_spread_short_delta_abs": "約 0.20（另有指數 SOP 0.16 版本，兩版本獨立保存）",
+            "credit_spread_long_delta_abs": "約 0.15",
+            "collateral_rule": "Short Put 有無現金擔保、Short Call 有無足量可交正股須逐筆核實",
+        },
+        "personal_overrides": {},
+        "exception_reason": "",
+    },
+    {
+        "id": "RULE_L2",
+        "lesson_code": "L2",
+        "title": "L2 交割、Greeks 與 Roll 調整分類（第 23–32、34–41 頁）",
+        "version": "L2-v2.0",
+        "source_ref": "L2 第 23–32、34–41 頁",
+        "class_defaults": {
+            "roll_types": ["Roll Up", "Roll Down", "Roll Forward", "Roll Up and Forward", "Roll Down and Forward", "縮短到期／反向調整警示"],
+            "greeks_policy": "沒有完整模型輸入不猜測 Greeks；絕不把 |Delta| 當成保證勝率",
+            "settlement_check": "區分歐式現金結算（如 XSP/SPX）與美式實物交收（如 SPY/TQQQ）",
+        },
+        "personal_overrides": {},
+        "exception_reason": "",
+    },
+    {
+        "id": "RULE_L3",
+        "lesson_code": "L3",
+        "title": "L3 市場背景與方向集中度（第 3–20 頁｜可選背景）",
+        "version": "L3-v2.0",
+        "source_ref": "L3 第 3–20 頁",
+        "class_defaults": {
+            "optional_fields": ["市場情緒", "VIX", "市場廣度", "均線位置", "MACD", "趨勢方向", "板塊", "方向集中度"],
+            "boundary": "僅作期權日誌背景（標明時間與來源），絕不修改每日 VCP 或基本面評分",
+        },
+        "personal_overrides": {},
+        "exception_reason": "",
+    },
+    {
+        "id": "RULE_L4",
+        "lesson_code": "L4",
+        "title": "L4 懶人版指數收租 Bull Put SOP（第 27–36 頁＋學生 SOP）",
+        "version": "L4-LAZY-v2.0",
+        "source_ref": "L4 第 27–36 頁＋Lawrence_Options_USD.xlsx「資金與SOP」",
+        "class_defaults": {
+            "trend_check": "日線價格在 SMA250 之上且 SMA250 向上，綠色背景，大漲小回",
+            "schedule": "逢週一（若與進階版混合操作則可隔週）",
+            "dte_range": "40–45 DTE",
+            "short_put_delta_abs": "約 0.16（約低於入場價 6%）",
+            "spread_width": "XSP 5 點／SPX 50 點",
+            "take_profit_rule": "達 50% 毛利離場提醒（與 21 DTE 提醒分開）",
+            "time_stop_rule": "剩餘 21 DTE 離場提醒（僅懶人版使用，不套用至進階版）",
+            "red_signal_rule": "背景轉紅或跌穿 SMA250 時提示暫停開新倉，不自動平舊倉",
+            "pool_template": "主池 50%／應對池 50%，每週新增上限 12.5%（應對池不自動開 Bear Call）",
+        },
+        "personal_overrides": {},
+        "exception_reason": "",
+    },
+    {
+        "id": "RULE_L5",
+        "lesson_code": "L5",
+        "title": "L5 進階版升勢回調 Bull Put／跌勢反彈 Bear Call（第 4–12 頁＋學生 SOP）",
+        "version": "L5-ADV-v2.0",
+        "source_ref": "L5 第 4–12 頁＋Lawrence_Options_USD.xlsx「資金與SOP」",
+        "class_defaults": {
+            "bull_put_setup": "SMA250 上方且向上、綠色背景；深度回調後重上 SMA30 或回調支持位",
+            "bear_call_setup": "跌勢反彈阻力位、紅色背景，與 Bull Put 分開管理",
+            "dte_range": "約 45 DTE 或以上",
+            "short_leg_delta_abs": "約 0.20",
+            "exit_triggers": ["50% 毛利提醒", "趨勢轉變", "失守關鍵位", "跌穿／升穿短腿行使價提示"],
+            "time_stop_rule": "不共用懶人版 21 日強制離場規則",
+            "pool_template": "Bull Put 60%／Bear Call 40%",
+        },
+        "personal_overrides": {},
+        "exception_reason": "",
+    },
+    {
+        "id": "RULE_L6",
+        "lesson_code": "L6",
+        "title": "L6 跌勢策略對比與持股避險（第 4–29 頁）",
+        "version": "L6-v2.0",
+        "source_ref": "L6 第 4–29 頁",
+        "class_defaults": {
+            "bearish_comparison": ["Long Put (S06)", "Bear Put Spread (S08)", "Bear Call Spread (S09)"],
+            "hedge_scenarios": "Protective Put (S12) 與 Long Collar (S13) 必須測試跌穿、區間、升穿三種情境",
+        },
+        "personal_overrides": {},
+        "exception_reason": "",
+    },
+    {
+        "id": "RULE_L7",
+        "lesson_code": "L7",
+        "title": "L7 升勢比較、Covered Call 與 Wheel（第 9–38 頁＋學生 SOP）",
+        "version": "L7-v2.0",
+        "source_ref": "L7 第 9–38 頁＋學生 SOP",
+        "class_defaults": {
+            "bullish_comparison": ["Long Call (S01)", "Bull Call Spread (S03)", "Bull Put Spread (S04)"],
+            "wheel_general_sop": "Short Put 約 30 DTE 或以上、Covered Call 約 14–30 DTE；兩者 |Delta| 約 0.10–0.20",
+            "wheel_2x_etf_notes": "2 倍槓桿 ETF Wheel（如 TQQQ）須核對流動性、基金存續、槓桿耗損及 30–90 DTE 課堂例子",
+            "yield_formula": "Short Put 收益率 = 淨權利金 ÷ 接貨金額；簡單年化 = 收益率 × 365 ÷ 實際天數（區分假設收足權利金與真實交易回報）",
+            "checklist": ["財報日期", "可接貨現金", "持股底線（如保留 100 股）"],
+        },
+        "personal_overrides": {},
+        "exception_reason": "",
+    },
+    {
+        "id": "RULE_L8",
+        "lesson_code": "L8",
+        "title": "L8 LEAPS、PMCC／Diagonal 與長天期 Short Put（第 9–30、33–37 頁＋抄底 SOP）",
+        "version": "L8-v2.0",
+        "source_ref": "L8 第 9–30、33–37 頁＋導師總表＋抄底與吸貨 SOP",
+        "class_defaults": {
+            "leaps_dte": "一年以上（>= 365 DTE）",
+            "leaps_delta_abs_l8": "約 0.70–0.80（L8 課堂）",
+            "leaps_delta_abs_tutor_sheet": "可至 0.85（導師總表版本，分開保留）",
+            "pmcc_short_call": "兩週至一個月（14–30 DTE）、|Delta| 0.20–0.30；短 Call 與長 Call 分腿 Roll",
+            "long_term_short_put": "普通股票與 2 倍槓桿 ETF 分開管理；2 倍槓桿 ETF 超過 90 日顯示教材警示",
+        },
+        "personal_overrides": {},
+        "exception_reason": "",
+    },
+]
+
+CASH_EUROPEAN_SYMBOLS = {"XSP", "SPX", "SPXW", "NDX", "RUT", "VIX"}
+LEVERAGED_2X_ETFS = {"QLD", "SSO", "USD", "TQQQ", "SOXL", "UPRO", "NVDL", "TSLL"}
+
+LEG_TOKEN_RE = re.compile(r"^(SHORT|LONG|BUY|SELL)_(\d+(?:\.\d+)?)(P|C)$", re.IGNORECASE)
+
+
+def infer_settlement_style(symbol: str, explicit: Optional[str] = None) -> str:
+    if explicit and explicit.upper() in ("PHYSICAL", "CASH_EUROPEAN", "CASH_AMERICAN"):
+        return explicit.upper()
+    sym = (symbol or "").upper().strip()
+    if sym in CASH_EUROPEAN_SYMBOLS:
+        return "CASH_EUROPEAN"
+    return "PHYSICAL"
+
+
+def parse_structure_code(structure: str, symbol: str, expiry: Optional[str], multiplier: Decimal = Decimal("100")) -> List[Dict[str, Any]]:
+    """Parse canonical structure strings like SHORT_100P_LONG_95P or LONG_90P_SHORT_95P_SHORT_105C_LONG_110C."""
+    if not structure:
+        return []
+    parts = structure.strip().upper().split("_")
+    legs: List[Dict[str, Any]] = []
+    idx = 0
+    while idx + 1 < len(parts):
+        token = f"{parts[idx]}_{parts[idx+1]}"
+        m = LEG_TOKEN_RE.match(token)
+        if m:
+            dir_word, strike_str, cp = m.groups()
+            side = "SELL" if dir_word in ("SHORT", "SELL") else "BUY"
+            open_action = "STO" if side == "SELL" else "BTO"
+            right = "PUT" if cp == "P" else "CALL"
+            legs.append(
+                {
+                    "asset_class": "OPTION",
+                    "symbol": symbol.upper(),
+                    "expiry": expiry,
+                    "right": right,
+                    "strike": str(d(strike_str)),
+                    "multiplier": str(multiplier),
+                    "ratio": "1",
+                    "side": side,
+                    "open_action": open_action,
+                    "settlement_style": infer_settlement_style(symbol),
+                    "is_standard": True,
+                }
+            )
+            idx += 2
+        else:
+            idx += 1
+    return legs
+
+
+def classify_roll_direction(old_legs: List[Dict[str, Any]], new_legs: List[Dict[str, Any]]) -> str:
+    """Classify L2 Roll direction: Roll Up, Down, Forward, Up and Forward, Down and Forward, or Shortened/Reverse."""
+    old_opts = [l for l in old_legs if l.get("asset_class", "OPTION") == "OPTION"]
+    new_opts = [l for l in new_legs if l.get("asset_class", "OPTION") == "OPTION"]
+    if not old_opts or not new_opts:
+        return "未能分類（缺少期權腿）"
+    # Compare primary short leg if available, else first leg
+    old_ref = next((l for l in old_opts if l.get("side") == "SELL"), old_opts[0])
+    new_ref = next((l for l in new_opts if l.get("side") == "SELL"), new_opts[0])
+    old_k = d(old_ref.get("strike"), ZERO)
+    new_k = d(new_ref.get("strike"), ZERO)
+    old_exp = old_ref.get("expiry") or ""
+    new_exp = new_ref.get("expiry") or ""
+
+    if old_ref.get("right") != new_ref.get("right") or old_ref.get("side") != new_ref.get("side"):
+        return "反向或跨類型調整（請核對方向）"
+
+    strike_dir = "SAME"
+    if new_k > old_k:
+        strike_dir = "UP"
+    elif new_k < old_k:
+        strike_dir = "DOWN"
+
+    exp_dir = "SAME"
+    if new_exp and old_exp:
+        if new_exp > old_exp:
+            exp_dir = "FORWARD"
+        elif new_exp < old_exp:
+            exp_dir = "BACKWARD"
+
+    if exp_dir == "BACKWARD":
+        return f"縮短到期調整（{strike_dir} / Shorter Expiry — 請核對）"
+    if strike_dir == "UP" and exp_dir == "FORWARD":
+        return "Roll Up and Forward"
+    if strike_dir == "DOWN" and exp_dir == "FORWARD":
+        return "Roll Down and Forward"
+    if exp_dir == "FORWARD":
+        return "Roll Forward"
+    if strike_dir == "UP":
+        return "Roll Up"
+    if strike_dir == "DOWN":
+        return "Roll Down"
+    return "同價同到期再調倉"
+
+
+def recognize_strategy(
+    legs: List[Dict[str, Any]],
+    verified_cash: Optional[Decimal] = None,
+    verified_stock_shares: Optional[Decimal] = None,
+    sets: Decimal = Decimal("1"),
+    dte: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Independently recognize actual option/stock structure from legs.
+    Never modifies actual legs based on user intent.
+    """
+    warnings: List[str] = []
+    if not legs:
+        return {
+            "strategy_code": "CUSTOM",
+            "strategy_name": "未輸入合約腿",
+            "cashflow_hint": "UNKNOWN",
+            "has_unbounded_risk": False,
+            "is_standard_combo": False,
+            "warnings": ["尚未輸入任何合約腿"],
+            "coverage": {},
+        }
+
+    opt_legs = [l for l in legs if l.get("asset_class", "OPTION") == "OPTION"]
+    stk_legs = [l for l in legs if l.get("asset_class") == "STOCK" or l.get("right") == "STOCK"]
+
+    # Check non-standard contracts or mixed symbols/multipliers
+    symbols = {str(l.get("symbol", "")).upper() for l in legs if l.get("symbol")}
+    non_standard = any(l.get("is_standard") is False for l in opt_legs)
+    multipliers = {d(l.get("multiplier", 100)) for l in opt_legs}
+    expiries = {l.get("expiry") for l in opt_legs if l.get("expiry")}
+    settlements = {infer_settlement_style(str(l.get("symbol", "")), l.get("settlement_style")) for l in opt_legs}
+
+    if len(symbols) > 1:
+        warnings.append("包含多個不同標的，不套用標準單一標的組合公式。")
+    if non_standard:
+        warnings.append("包含非標準／調整合約，須以券商實際規格與保證金為準，阻止普通價差推算。")
+    if len(multipliers) > 1:
+        warnings.append("各腿合約乘數不一致，不可當作標準等量組合。")
+    if len(settlements) > 1:
+        warnings.append("各腿交割方式不一致，請核對合約規格。")
+
+    primary_symbol = next(iter(symbols), "")
+    settlement_style = next(iter(settlements), infer_settlement_style(primary_symbol))
+    if settlement_style == "CASH_EUROPEAN":
+        warnings.append(f"{primary_symbol or '指數期權'} 屬歐式現金結算（無提前指派，到期以現金結算，不會新增正股持倉）。")
+    elif opt_legs:
+        warnings.append(f"{primary_symbol or '美股／ETF'} 屬美式實物交收（留意提前指派、除息、到期夾腿、最後交易時間及 AM/PM 結算）。")
+
+    if primary_symbol in LEVERAGED_2X_ETFS and dte is not None and dte > 90:
+        if any(l.get("right") == "PUT" and l.get("side") == "SELL" for l in opt_legs):
+            warnings.append("教材警示（L8）：2 倍／槓桿 ETF 長天期 Short Put 超過 90 DTE，請注意槓桿耗損與基金存續風險。")
+
+    # Stock coverage calculation (existing verified shares + stock legs inside combo)
+    combo_stock_shares = sum(
+        (d(l.get("ratio", 1)) * d(l.get("multiplier", 1)) * (Decimal("1") if l.get("side") == "BUY" else Decimal("-1")) * sets)
+        for l in stk_legs
+    )
+    total_available_shares = (verified_stock_shares or ZERO) + max(ZERO, combo_stock_shares)
+
+    # Check Short Call coverage independently (never treat cash or future Put assignment as Call coverage!)
+    short_call_shares_needed = sum(
+        (d(l.get("ratio", 1)) * d(l.get("multiplier", 100)) * sets)
+        for l in opt_legs
+        if l.get("right") == "CALL" and l.get("side") == "SELL"
+    )
+    long_call_shares_same_or_later = sum(
+        (d(l.get("ratio", 1)) * d(l.get("multiplier", 100)) * sets)
+        for l in opt_legs
+        if l.get("right") == "CALL" and l.get("side") == "BUY"
+    )
+
+    covered_call_shares = min(total_available_shares, short_call_shares_needed)
+    uncovered_call_shares_by_stock = max(ZERO, short_call_shares_needed - total_available_shares)
+    net_naked_call_shares = max(ZERO, short_call_shares_needed - total_available_shares - long_call_shares_same_or_later)
+
+    # Check Short Put assignment obligation independently
+    short_put_assignment_cash = sum(
+        (d(l.get("strike", 0)) * d(l.get("ratio", 1)) * d(l.get("multiplier", 100)) * sets)
+        for l in opt_legs
+        if l.get("right") == "PUT" and l.get("side") == "SELL"
+    )
+    short_put_shares = sum(
+        (d(l.get("ratio", 1)) * d(l.get("multiplier", 100)) * sets)
+        for l in opt_legs
+        if l.get("right") == "PUT" and l.get("side") == "SELL"
+    )
+
+    coverage = {
+        "available_stock_shares": str(total_available_shares),
+        "short_call_shares_needed": str(short_call_shares_needed),
+        "covered_call_shares": str(covered_call_shares),
+        "uncovered_call_shares_by_stock": str(uncovered_call_shares_by_stock),
+        "net_naked_call_shares": str(net_naked_call_shares),
+        "short_put_shares_if_assigned": str(short_put_shares),
+        "short_put_assignment_cash": str(q2(short_put_assignment_cash)),
+        "cash_secured_verified": (verified_cash is not None and verified_cash >= short_put_assignment_cash) if short_put_assignment_cash > ZERO else None,
+    }
+
+    has_unbounded_risk = net_naked_call_shares > ZERO
+    if has_unbounded_risk:
+        warnings.append(
+            f"裸賣 Call 警示：欠缺 {int(net_naked_call_shares)} 股可交正股（或對應保護性長 Call），上行虧損理論無上限，必須核對券商保證金！"
+        )
+
+    # Check Personal 2:1 Template (2 Short Put + 1 Short Call, same strike/expiry)
+    if (
+        len(opt_legs) == 2
+        and len(stk_legs) == 0
+        and len(expiries) <= 1
+        and not non_standard
+    ):
+        puts_s = [l for l in opt_legs if l.get("right") == "PUT" and l.get("side") == "SELL"]
+        calls_s = [l for l in opt_legs if l.get("right") == "CALL" and l.get("side") == "SELL"]
+        if len(puts_s) == 1 and len(calls_s) == 1:
+            p_ratio = d(puts_s[0].get("ratio", 1))
+            c_ratio = d(calls_s[0].get("ratio", 1))
+            if p_ratio == Decimal("2") and c_ratio == Decimal("1"):
+                warnings.append(
+                    f"個人 2:1 範本（未核實為導師統一定義）：Put 接貨責任為 {int(short_put_shares)} 股（需現金 ${q2(short_put_assignment_cash)}）；"
+                    "Short Call 交貨責任獨立核對，不可假設將來 Put 接貨等於現時有股票覆蓋。"
+                )
+                return {
+                    "strategy_code": "PERSONAL_MC_2_1",
+                    "strategy_name": "麥記全餐（個人 2:1 範本）",
+                    "cashflow_hint": "CREDIT",
+                    "has_unbounded_risk": has_unbounded_risk,
+                    "is_standard_combo": False,
+                    "settlement_style": settlement_style,
+                    "warnings": warnings,
+                    "coverage": coverage,
+                }
+
+    # Check Stock + Options strategies (S12 Protective Put, S13 Collar, L7 Covered Call)
+    if len(stk_legs) == 1 and stk_legs[0].get("side") == "BUY" and not non_standard:
+        if len(opt_legs) == 1:
+            leg = opt_legs[0]
+            if leg.get("right") == "PUT" and leg.get("side") == "BUY":
+                protected_shares = d(leg.get("ratio", 1)) * d(leg.get("multiplier", 100)) * sets
+                unprotected = max(ZERO, total_available_shares - protected_shares)
+                coverage["protected_shares"] = str(min(total_available_shares, protected_shares))
+                coverage["unprotected_shares"] = str(unprotected)
+                if unprotected > ZERO:
+                    warnings.append(f"有 {int(unprotected)} 股未受 Put 保護。")
+                return {
+                    "strategy_code": "S12",
+                    "strategy_name": "Protective Put 保護性認沽",
+                    "cashflow_hint": "DEBIT",
+                    "has_unbounded_risk": False,
+                    "is_standard_combo": True,
+                    "settlement_style": settlement_style,
+                    "warnings": warnings,
+                    "coverage": coverage,
+                }
+            if leg.get("right") == "CALL" and leg.get("side") == "SELL":
+                if uncovered_call_shares_by_stock > ZERO:
+                    warnings.append(
+                        f"首 {int(covered_call_shares // d(leg.get('multiplier', 100)))} 張有正股覆蓋（仍可能被指派交貨），"
+                        f"超出部分欠缺 {int(uncovered_call_shares_by_stock)} 股屬裸 Call，上行虧損無上限！"
+                    )
+                else:
+                    warnings.append("持股已覆蓋賣出 Call，但到期若升穿行使價須按行使價交貨，會令持股數量減少。")
+                return {
+                    "strategy_code": "L7_COVERED_CALL" if uncovered_call_shares_by_stock == ZERO else "CUSTOM",
+                    "strategy_name": "Covered Call 備兌認購" if uncovered_call_shares_by_stock == ZERO else "部分備兌＋裸賣 Call（欠股警告）",
+                    "cashflow_hint": "CREDIT",
+                    "has_unbounded_risk": has_unbounded_risk,
+                    "is_standard_combo": uncovered_call_shares_by_stock == ZERO,
+                    "settlement_style": settlement_style,
+                    "warnings": warnings,
+                    "coverage": coverage,
+                }
+        if len(opt_legs) == 2 and len(expiries) <= 1:
+            long_p = [l for l in opt_legs if l.get("right") == "PUT" and l.get("side") == "BUY"]
+            short_c = [l for l in opt_legs if l.get("right") == "CALL" and l.get("side") == "SELL"]
+            if len(long_p) == 1 and len(short_c) == 1 and d(long_p[0]["strike"]) <= d(short_c[0]["strike"]):
+                return {
+                    "strategy_code": "S13",
+                    "strategy_name": "Long Collar 領口策略",
+                    "cashflow_hint": "DEBIT",
+                    "has_unbounded_risk": has_unbounded_risk,
+                    "is_standard_combo": not has_unbounded_risk,
+                    "settlement_style": settlement_style,
+                    "warnings": warnings,
+                    "coverage": coverage,
+                }
+
+    # Pure option strategies (no stock leg inside combo, though verified_stock_shares may cover Short Call)
+    if len(stk_legs) == 0 and not non_standard and len(symbols) <= 1 and len(multipliers) <= 1:
+        # 1-leg option strategies
+        if len(opt_legs) == 1:
+            leg = opt_legs[0]
+            right = leg.get("right")
+            side = leg.get("side")
+            if right == "CALL" and side == "BUY":
+                return {
+                    "strategy_code": "S01",
+                    "strategy_name": "Long Call 買入認購",
+                    "cashflow_hint": "DEBIT",
+                    "has_unbounded_risk": False,
+                    "is_standard_combo": True,
+                    "settlement_style": settlement_style,
+                    "warnings": warnings,
+                    "coverage": coverage,
+                }
+            if right == "PUT" and side == "BUY":
+                return {
+                    "strategy_code": "S06",
+                    "strategy_name": "Long Put 買入認沽",
+                    "cashflow_hint": "DEBIT",
+                    "has_unbounded_risk": False,
+                    "is_standard_combo": True,
+                    "settlement_style": settlement_style,
+                    "warnings": warnings,
+                    "coverage": coverage,
+                }
+            if right == "PUT" and side == "SELL":
+                if verified_cash is not None and verified_cash >= short_put_assignment_cash:
+                    return {
+                        "strategy_code": "S02",
+                        "strategy_name": "Cash-Secured Put 現金擔保賣 Put",
+                        "cashflow_hint": "CREDIT",
+                        "has_unbounded_risk": False,
+                        "is_standard_combo": True,
+                        "settlement_style": settlement_style,
+                        "warnings": warnings,
+                        "coverage": coverage,
+                    }
+                warnings.append("擔保未確認：尚未核實足夠現金擔保接貨額，暫記作 Short Put（非 Cash-Secured Put）。")
+                return {
+                    "strategy_code": "SHORT_PUT",
+                    "strategy_name": "Short Put 賣出認沽（現金擔保未核實）",
+                    "cashflow_hint": "CREDIT",
+                    "has_unbounded_risk": False,
+                    "is_standard_combo": True,
+                    "settlement_style": settlement_style,
+                    "warnings": warnings,
+                    "coverage": coverage,
+                }
+            if right == "CALL" and side == "SELL":
+                if verified_stock_shares is not None and verified_stock_shares > ZERO:
+                    if uncovered_call_shares_by_stock == ZERO:
+                        warnings.append("已有足量可交正股覆蓋（Covered Call），但升穿行使價仍可能被指派交貨。")
+                        return {
+                            "strategy_code": "L7_COVERED_CALL",
+                            "strategy_name": "Covered Call 備兌認購（配對現有持股）",
+                            "cashflow_hint": "CREDIT",
+                            "has_unbounded_risk": False,
+                            "is_standard_combo": True,
+                            "settlement_style": settlement_style,
+                            "warnings": warnings,
+                            "coverage": coverage,
+                        }
+                    else:
+                        covered_ct = int(covered_call_shares // d(leg.get("multiplier", 100)))
+                        warnings.append(
+                            f"現有持股僅覆蓋首 {covered_ct} 張（仍可能交貨），其餘欠缺 {int(uncovered_call_shares_by_stock)} 股屬裸賣 Call！"
+                        )
+                else:
+                    warnings.append("不因帳戶有現金就當作 Covered Call；無持股保障屬裸賣 Call（教材別名 Cash-Secured Call），上行損失無上限。")
+                return {
+                    "strategy_code": "S07",
+                    "strategy_name": "Short Call 賣出認購（教材別名 Cash-Secured Call）",
+                    "cashflow_hint": "CREDIT",
+                    "has_unbounded_risk": has_unbounded_risk,
+                    "is_standard_combo": False,
+                    "settlement_style": settlement_style,
+                    "warnings": warnings,
+                    "coverage": coverage,
+                }
+
+        # 2-leg option strategies
+        if len(opt_legs) == 2:
+            l1, l2 = opt_legs[0], opt_legs[1]
+            r1, r2 = l1.get("right"), l2.get("right")
+            s1, s2 = l1.get("side"), l2.get("side")
+            k1, k2 = d(l1.get("strike", 0)), d(l2.get("strike", 0))
+            q1, q2_r = d(l1.get("ratio", 1)), d(l2.get("ratio", 1))
+            e1, e2 = l1.get("expiry") or "", l2.get("expiry") or ""
+
+            # Same expiry & equal ratio
+            if e1 == e2 and q1 == q2_r:
+                # Long Straddle: same strike, 1 Long Call + 1 Long Put
+                if k1 == k2 and s1 == "BUY" and s2 == "BUY" and {r1, r2} == {"CALL", "PUT"}:
+                    return {
+                        "strategy_code": "S11",
+                        "strategy_name": "Long Straddle 馬鞍式組合",
+                        "cashflow_hint": "DEBIT",
+                        "has_unbounded_risk": False,
+                        "is_standard_combo": True,
+                        "settlement_style": settlement_style,
+                        "warnings": warnings,
+                        "coverage": coverage,
+                    }
+                # Vertical spreads: same right, opposite sides, different strikes
+                if r1 == r2 and s1 != s2 and k1 != k2:
+                    long_leg = l1 if s1 == "BUY" else l2
+                    short_leg = l1 if s1 == "SELL" else l2
+                    lk, sk = d(long_leg["strike"]), d(short_leg["strike"])
+                    if r1 == "CALL" and lk < sk:
+                        return {
+                            "strategy_code": "S03",
+                            "strategy_name": "Bull Call Spread 牛市看漲價差",
+                            "cashflow_hint": "DEBIT",
+                            "has_unbounded_risk": False,
+                            "is_standard_combo": True,
+                            "settlement_style": settlement_style,
+                            "warnings": warnings,
+                            "coverage": coverage,
+                        }
+                    if r1 == "CALL" and sk < lk:
+                        return {
+                            "strategy_code": "S09",
+                            "strategy_name": "Bear Call Spread 熊市看漲價差",
+                            "cashflow_hint": "CREDIT",
+                            "has_unbounded_risk": False,
+                            "is_standard_combo": True,
+                            "settlement_style": settlement_style,
+                            "warnings": warnings,
+                            "coverage": coverage,
+                        }
+                    if r1 == "PUT" and sk > lk:
+                        return {
+                            "strategy_code": "S04",
+                            "strategy_name": "Bull Put Spread 牛市看跌價差",
+                            "cashflow_hint": "CREDIT",
+                            "has_unbounded_risk": False,
+                            "is_standard_combo": True,
+                            "settlement_style": settlement_style,
+                            "warnings": warnings,
+                            "coverage": coverage,
+                        }
+                    if r1 == "PUT" and lk > sk:
+                        return {
+                            "strategy_code": "S08",
+                            "strategy_name": "Bear Put Spread 熊市看跌價差",
+                            "cashflow_hint": "DEBIT",
+                            "has_unbounded_risk": False,
+                            "is_standard_combo": True,
+                            "settlement_style": settlement_style,
+                            "warnings": warnings,
+                            "coverage": coverage,
+                        }
+            # Different expiries (Calendar / Diagonal)
+            if e1 and e2 and e1 != e2 and r1 == r2 and s1 != s2 and q1 == q2_r:
+                long_leg = l1 if s1 == "BUY" else l2
+                short_leg = l1 if s1 == "SELL" else l2
+                if (long_leg.get("expiry") or "") > (short_leg.get("expiry") or ""):
+                    if d(long_leg["strike"]) == d(short_leg["strike"]):
+                        warnings.append("額外補充跨期策略（Calendar Spread，非導師 Excel 主表項目）：須設定近月到期時遠月剩餘價值與波幅假設，不硬套同到期損益。")
+                        return {
+                            "strategy_code": "EXTRA_CALENDAR",
+                            "strategy_name": "Calendar Spread 日曆價差（額外補充）",
+                            "cashflow_hint": "DEBIT",
+                            "has_unbounded_risk": False,
+                            "is_standard_combo": False,
+                            "is_multi_expiry": True,
+                            "settlement_style": settlement_style,
+                            "warnings": warnings,
+                            "coverage": coverage,
+                        }
+                    if r1 == "CALL":
+                        warnings.append("跨期對角價差（Call Diagonal／PMCC）：分開管理遠近月到期日與短腿 Roll，遠期 LEAPS Call 不可當作持有正股。")
+                        return {
+                            "strategy_code": "S05",
+                            "strategy_name": "Call Diagonal／課堂 PMCC",
+                            "cashflow_hint": "DEBIT",
+                            "has_unbounded_risk": False,
+                            "is_standard_combo": False,
+                            "is_multi_expiry": True,
+                            "settlement_style": settlement_style,
+                            "warnings": warnings,
+                            "coverage": coverage,
+                        }
+                else:
+                    warnings.append("警告：買入腿到期日早於賣出腿到期日（錯到期／反向跨期），賣出腿到期前將暴露無保護風險！")
+
+        # 4-leg Iron Condor (S10): Buy low Put, Sell high Put, Sell low Call, Buy high Call (same expiry, equal ratio)
+        if len(opt_legs) == 4 and len(expiries) == 1:
+            ratios = {d(l.get("ratio", 1)) for l in opt_legs}
+            if len(ratios) == 1:
+                lp = [l for l in opt_legs if l["right"] == "PUT" and l["side"] == "BUY"]
+                sp = [l for l in opt_legs if l["right"] == "PUT" and l["side"] == "SELL"]
+                sc = [l for l in opt_legs if l["right"] == "CALL" and l["side"] == "SELL"]
+                lc = [l for l in opt_legs if l["right"] == "CALL" and l["side"] == "BUY"]
+                if len(lp) == 1 and len(sp) == 1 and len(sc) == 1 and len(lc) == 1:
+                    k_lp, k_sp, k_sc, k_lc = d(lp[0]["strike"]), d(sp[0]["strike"]), d(sc[0]["strike"]), d(lc[0]["strike"])
+                    if k_lp < k_sp <= k_sc < k_lc:
+                        put_w = k_sp - k_lp
+                        call_w = k_lc - k_sc
+                        if put_w != call_w:
+                            warnings.append(f"不等翼鐵鷹：Put 翼闊 {put_w}、Call 翼闊 {call_w}，按較闊一邊（{max(put_w, call_w)}）計算預留及最大虧損。")
+                        return {
+                            "strategy_code": "S10",
+                            "strategy_name": "Iron Condor 收款鐵鷹",
+                            "cashflow_hint": "CREDIT",
+                            "has_unbounded_risk": False,
+                            "is_standard_combo": True,
+                            "settlement_style": settlement_style,
+                            "warnings": warnings,
+                            "coverage": coverage,
+                        }
+
+    warnings.append("非標準預定義多腿組合（以自訂策略處理），請逐項核對各腿損益與券商保證金。")
+    return {
+        "strategy_code": "CUSTOM",
+        "strategy_name": "自訂多腿組合",
+        "cashflow_hint": "UNKNOWN",
+        "has_unbounded_risk": has_unbounded_risk,
+        "is_standard_combo": False,
+        "is_multi_expiry": len(expiries) > 1,
+        "settlement_style": settlement_style,
+        "warnings": warnings,
+        "coverage": coverage,
+    }
+
+
+def compare_intent_vs_actual(
+    intended_strategy: Optional[str],
+    recognized: Dict[str, Any],
+    net_type: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Compare user's stated intent against independently recognized structure.
+    Never alters the legs. Returns clear Cantonese mismatch warning if reversed/different.
+    """
+    if not intended_strategy or intended_strategy in ("UNDECIDED", "CLOSE_ONLY"):
+        return {"matches_intent": True, "alert": None, "suggest_sim_compare": False}
+
+    actual_code = recognized.get("strategy_code")
+    if intended_strategy == actual_code:
+        return {"matches_intent": True, "alert": None, "suggest_sim_compare": False}
+
+    intended_meta = STRATEGY_BY_ID.get(intended_strategy, {"name_zh": intended_strategy, "name_en": intended_strategy})
+    actual_name = recognized.get("strategy_name", actual_code)
+    cash_hint = recognized.get("cashflow_hint") or net_type or "UNKNOWN"
+    cash_phrase = "開倉會收錢（Net Credit）" if cash_hint == "CREDIT" else ("開倉會畀錢（Net Debit）" if cash_hint == "DEBIT" else "請核對開倉收付方向")
+
+    # Specific buy/sell reversal pairs
+    reversal_pairs = {("S04", "S08"), ("S08", "S04"), ("S03", "S09"), ("S09", "S03")}
+    is_reversed = (intended_strategy, actual_code) in reversal_pairs
+    prefix = "⚠️ 方向倒轉警示：" if is_reversed else "⚠️ 策略與意圖不符："
+    alert = (
+        f"{prefix}你想做 {intended_meta['name_en']}，但實際輸入係 {actual_name}。"
+        f"{cash_phrase}。系統已保留你輸入嘅真實腿方向，唔會暗改。要唔要另開模擬副本比較？"
+    )
+    return {
+        "matches_intent": False,
+        "is_reversed": is_reversed,
+        "alert": alert,
+        "suggest_sim_compare": True,
+    }

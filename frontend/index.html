@@ -1,0 +1,530 @@
+<!DOCTYPE html>
+<html lang="zh-HK">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>Lawrence 期權策略工作台 V2</title>
+  <link rel="manifest" href="/static/manifest.webmanifest" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Prototype & Safety Ribbon -->
+    <div class="safety-ribbon">
+      <span>🛡️ <strong>獨立本機原型 V2</strong>（未接入遠端原版）｜只供記錄、研究及模擬，絕不落真倉、不連券商下單</span>
+      <div class="ribbon-toggles">
+        <button id="btnToggleSimple" class="pill-btn" type="button">簡易模式：關</button>
+        <button id="btnToggleTeach" class="pill-btn" type="button">教學提示：開</button>
+      </div>
+    </div>
+
+    <!-- Main Header & Global Scope Bar -->
+    <header class="top-header">
+      <div class="brand-row">
+        <div>
+          <h1 class="brand-title">Lawrence 期權策略工作台 <span class="badge-v2">V2</span></h1>
+          <div id="clockBar" class="clock-bar">載入時區時間（紐約 ET / Las Vegas PT）…</div>
+        </div>
+        <div class="header-actions">
+          <button id="btnQuickOpenTrade" class="btn btn-primary" type="button">＋ 記一筆交易</button>
+          <button id="btnQuickImport" class="btn btn-secondary" type="button">匯入成交</button>
+        </div>
+      </div>
+
+      <!-- Account -> Pool -> Basis -> Period Selectors -->
+      <div class="scope-bar">
+        <label class="scope-field">
+          <span>戶口（示範／模擬／實盤隔離）</span>
+          <select id="selAccount"></select>
+        </label>
+        <label class="scope-field">
+          <span>資金池</span>
+          <select id="selPool"></select>
+        </label>
+        <label class="scope-field">
+          <span>配置基數</span>
+          <select id="selBasis">
+            <option value="">依資金池預設</option>
+            <option value="FIXED">固定本金模式</option>
+            <option value="REALIZED">已實現盈虧模式</option>
+            <option value="DYNAMIC">舊表動態模式</option>
+          </select>
+        </label>
+        <label class="scope-field">
+          <span>時段</span>
+          <select id="selPeriod">
+            <option value="ALL">全部期間</option>
+            <option value="MONTH">本月</option>
+            <option value="WEEK">本週（紐約週一）</option>
+            <option value="YTD">年初至今 YTD</option>
+          </select>
+        </label>
+      </div>
+    </header>
+
+    <!-- Primary Navigation Tabs -->
+    <nav class="main-nav" role="tablist" aria-label="主要功能頁籤">
+      <button class="nav-tab active" data-tab="dashboard" type="button">總覽與持倉</button>
+      <button class="nav-tab" data-tab="ordercheck" type="button">落單核對／模擬</button>
+      <button class="nav-tab" data-tab="capital" type="button">資金池與試算</button>
+      <button class="nav-tab" data-tab="strategies" type="button">課程覆蓋 S01–S14</button>
+      <button class="nav-tab" data-tab="calendar" type="button">月曆與覆盤</button>
+      <button class="nav-tab" data-tab="importexport" type="button">匯入／對帳／還原</button>
+    </nav>
+
+    <!-- Toast Notification -->
+    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+    <!-- TAB 1: DASHBOARD -->
+    <main id="tab-dashboard" class="tab-panel active">
+      <!-- First Screen: 4 Clickable KPI Cards -->
+      <section class="kpi-grid" aria-label="核心指標">
+        <button class="kpi-card" data-kpi="used_budget" type="button">
+          <div class="kpi-label">已用預算（點擊睇公式）</div>
+          <div id="kpiUsed" class="kpi-value mono">$0.00</div>
+          <div id="kpiUsedSub" class="kpi-sub">未平倉＋待成交預留</div>
+        </button>
+        <button class="kpi-card" data-kpi="available_budget" type="button">
+          <div class="kpi-label">可分配餘額（點擊睇公式）</div>
+          <div id="kpiAvail" class="kpi-value mono">$0.00</div>
+          <div id="kpiAvailSub" class="kpi-sub">策略預算可用額</div>
+        </button>
+        <button class="kpi-card" data-kpi="realized_net_pnl" type="button">
+          <div class="kpi-label">已實現淨盈虧（點擊睇公式）</div>
+          <div id="kpiRealized" class="kpi-value mono">$0.00</div>
+          <div id="kpiRealizedSub" class="kpi-sub">按平倉交易日計算</div>
+        </button>
+        <button class="kpi-card" data-kpi="unrealized_pnl" type="button">
+          <div class="kpi-label">未實現盈虧（點擊睇公式）</div>
+          <div id="kpiUnrealized" class="kpi-value mono">$0.00</div>
+          <div id="kpiUnrealizedSub" class="kpi-sub">欠報價絕不填 0</div>
+        </button>
+      </section>
+
+      <!-- Three Strictly Separated Financial Concepts -->
+      <section class="three-concepts-grid">
+        <div class="card concept-card">
+          <div class="card-head">
+            <h3>1. 策略預算（Strategy Budget）</h3>
+            <span class="tag tag-info">自訂配置</span>
+          </div>
+          <div id="conceptBudgetBody" class="concept-body"></div>
+        </div>
+        <div class="card concept-card">
+          <div class="card-head">
+            <h3>2. 帳面現金（Book Cash）</h3>
+            <span class="tag tag-neutral">期權金≠盈利</span>
+          </div>
+          <div id="conceptCashBody" class="concept-body"></div>
+        </div>
+        <div class="card concept-card">
+          <div class="card-head">
+            <h3>3. 券商數字（Broker Metrics）</h3>
+            <span class="tag tag-warn">非自動連線</span>
+          </div>
+          <div id="conceptBrokerBody" class="concept-body"></div>
+        </div>
+      </section>
+
+      <!-- Alerts Strip -->
+      <section id="alertsSection" class="card alerts-card">
+        <div class="card-head">
+          <h3>風險與到期提示（即將到期／待核對／可能接貨／每週額度）</h3>
+        </div>
+        <div id="alertsList" class="alerts-list"></div>
+      </section>
+
+      <!-- Positions & Trade Log with Search / Filter / Sort -->
+      <section class="card">
+        <div class="card-head wrap-head">
+          <h3>持倉與交易日誌</h3>
+          <div class="filter-bar">
+            <input id="fltSearch" type="search" placeholder="搜尋代號、策略、標籤…" />
+            <select id="fltStatus">
+              <option value="ALL">全部狀態</option>
+              <option value="OPEN_GROUP">只看未平倉</option>
+              <option value="CLOSED_GROUP">只看已平倉／結算</option>
+              <option value="NEEDS_REC">只看待核對</option>
+            </select>
+            <select id="fltSort">
+              <option value="DATE_DESC">開倉日（新→舊）</option>
+              <option value="PNL_DESC">已實現盈虧（高→低）</option>
+              <option value="PNL_ASC">已實現盈虧（低→高）</option>
+              <option value="SYMBOL">代號 A→Z</option>
+            </select>
+          </div>
+        </div>
+        <div id="positionsContainer" class="positions-list"></div>
+      </section>
+    </main>
+
+    <!-- TAB 2: ORDER CHECK & SIMULATOR -->
+    <main id="tab-ordercheck" class="tab-panel">
+      <div class="sim-banner">🧪 <strong>測算預覽模式（未成交）</strong>｜先揀意圖，再獨立核對實際合約腿方向、收付口徑、止盈限價與到期損益。絕不會暗改你輸入嘅方向。</div>
+      <div class="split-layout">
+        <!-- Left: Input Card -->
+        <section class="card">
+          <div class="card-head">
+            <h3>落單前核對輸入</h3>
+            <select id="ocTemplateSelect" aria-label="載入策略範本">
+              <option value="">— 載入策略範本 (S01–S14 / 個人) —</option>
+            </select>
+          </div>
+
+          <div class="form-grid">
+            <label>
+              <span>我原本嘅交易意圖（不會改變實際腿）</span>
+              <select id="ocIntent">
+                <option value="S04">收權利金，希望唔跌穿某價（Bull Put Spread）</option>
+                <option value="S09">收權利金，希望唔升穿某價（Bear Call Spread）</option>
+                <option value="S08">畀權利金睇跌（Bear Put Spread）</option>
+                <option value="S03">畀權利金睇升（Bull Call Spread）</option>
+                <option value="S10">橫行區間收租（Iron Condor）</option>
+                <option value="S02">現金擔保接貨（Cash-Secured Put）</option>
+                <option value="L7_COVERED_CALL">已有正股想保留／做 Covered Call</option>
+                <option value="CLOSE_ONLY">只想平倉</option>
+                <option value="UNDECIDED">未決定／自訂核對</option>
+              </select>
+            </label>
+            <label>
+              <span>標的代號 Symbol</span>
+              <input id="ocSymbol" type="text" value="XSP" />
+            </label>
+            <label>
+              <span>開倉收付方向</span>
+              <select id="ocNetType">
+                <option value="CREDIT">收錢 Net Credit（賣出收權利金）</option>
+                <option value="DEBIT">畀錢 Net Debit（買入付權利金）</option>
+              </select>
+            </label>
+            <label>
+              <span>每股組合淨報價 ($)</span>
+              <input id="ocPrice" type="number" step="0.01" value="1.00" />
+            </label>
+            <label>
+              <span>組數 Sets</span>
+              <input id="ocSets" type="number" step="1" min="1" value="2" />
+            </label>
+            <label>
+              <span>合約乘數 Multiplier</span>
+              <input id="ocMult" type="number" step="1" value="100" />
+            </label>
+            <label>
+              <span>估計開平總費用 ($)</span>
+              <input id="ocFees" type="number" step="0.01" value="4.00" />
+            </label>
+            <label>
+              <span>價位單位 Tick Size</span>
+              <select id="ocTick">
+                <option value="0.01">$0.01</option>
+                <option value="0.05">$0.05</option>
+                <option value="0.10">$0.10</option>
+                <option value="">未知（不取整）</option>
+              </select>
+            </label>
+          </div>
+
+          <!-- Collateral / Stock Verification -->
+          <div class="form-grid compact-grid">
+            <label>
+              <span>已核實接貨現金（選填，核對 CSP）</span>
+              <input id="ocVerifiedCash" type="number" step="100" placeholder="未填＝擔保未確認" />
+            </label>
+            <label>
+              <span>已核實可交持股數（選填，核對 Covered Call）</span>
+              <input id="ocVerifiedShares" type="number" step="100" placeholder="例如 100 股 TQQQ" />
+            </label>
+            <label>
+              <span>自訂止盈淨賺金額 $（選填，如 T06 $120）</span>
+              <input id="ocTargetNetDollars" type="number" step="1" placeholder="選填" />
+            </label>
+            <label class="checkbox-row">
+              <input id="ocIncludeFees" type="checkbox" checked />
+              <span>止盈價扣費後仍達目標</span>
+            </label>
+          </div>
+
+          <!-- Editable Legs Table -->
+          <div class="subhead-row">
+            <h4>逐腿合約明細（每腿可獨立切換 Long/Short、Call/Put）</h4>
+            <button id="btnAddOcLeg" class="btn btn-small" type="button">＋ 加一腿</button>
+          </div>
+          <div id="ocLegsList" class="legs-editor"></div>
+
+          <div class="btn-row">
+            <button id="btnRunOrderCheck" class="btn btn-primary" type="button">即時核對與計算</button>
+            <button id="btnPresetT05" class="btn btn-secondary" type="button">試用 T05（方向倒轉示例）</button>
+            <button id="btnPresetT10" class="btn btn-secondary" type="button">試用 T10（麥記全餐 2:1）</button>
+            <button id="btnSendToTrade" class="btn btn-outline" type="button">以此組合記一筆真實／模擬成交</button>
+          </div>
+
+          <!-- Advanced Greeks Input -->
+          <details class="adv-details" open>
+            <summary>Greeks 模型估算（選填，欠輸入絕不猜測）</summary>
+            <div class="form-grid compact-grid">
+              <label><span>正股現價 Spot</span><input id="gkSpot" type="number" step="0.01" placeholder="例 595" /></label>
+              <label><span>行使價 Strike</span><input id="gkStrike" type="number" step="0.5" placeholder="例 580" /></label>
+              <label><span>剩餘天數 DTE</span><input id="gkDte" type="number" step="1" placeholder="例 42" /></label>
+              <label><span>隱含波幅 IV (如 0.22)</span><input id="gkIv" type="number" step="0.01" placeholder="例 0.22" /></label>
+            </div>
+          </details>
+
+          <!-- Screenshot Input & Privacy Redaction Helper -->
+          <details class="adv-details">
+            <summary>手機截圖輔助輸入（本機遮罩敏感資料＋預覽核實，不當即時報價）</summary>
+            <div class="screenshot-box">
+              <div class="form-grid compact-grid">
+                <label>
+                  <span>截圖類型</span>
+                  <select id="ssType">
+                    <option value="ORDER">掛單截圖（非成交）</option>
+                    <option value="EXECUTION">已成交截圖</option>
+                    <option value="POSITION">現有持倉截圖</option>
+                  </select>
+                </label>
+                <label>
+                  <span>選擇本機截圖（僅本機預覽，絕不上傳）</span>
+                  <input id="ssFile" type="file" accept="image/*" />
+                </label>
+              </div>
+              <div class="btn-row">
+                <button id="btnMaskTopBar" class="btn btn-small" type="button">一鍵遮罩頂部帳號欄</button>
+                <button id="btnClearMask" class="btn btn-small" type="button">重設遮罩</button>
+              </div>
+              <canvas id="ssCanvas" class="ss-canvas hidden"></canvas>
+              <p class="muted-note">提示：截圖價只作歷史核實參考，絕不當作即時市價；下一輪將再擴充 OCR 自動解析。</p>
+            </div>
+          </details>
+        </section>
+
+        <!-- Right: Results & Interactive Payoff Chart -->
+        <section class="card">
+          <div class="card-head">
+            <h3>核對結果（人話結論＋止盈＋到期損益圖）</h3>
+          </div>
+          <div id="ocResultArea" class="oc-results"></div>
+          <div class="chart-wrap">
+            <div class="subhead-row">
+              <h4>互動到期損益圖（可拖動檢視任意股價 S 之盈虧）</h4>
+              <span id="chartHoverReadout" class="mono highlight-chip">拖動或點擊圖表檢視</span>
+            </div>
+            <canvas id="payoffCanvas" width="640" height="280" class="payoff-canvas"></canvas>
+          </div>
+        </section>
+      </div>
+    </main>
+
+    <!-- TAB 3: CAPITAL POOLS & POSITION SIZER -->
+    <main id="tab-capital" class="tab-panel">
+      <div class="split-layout">
+        <section class="card">
+          <div class="card-head wrap-head">
+            <h3>資金池管理（獨立 vs 共用｜舊表範本）</h3>
+            <button id="btnApplyOldSheet" class="btn btn-secondary btn-small" type="button">套用舊表範本（懶人/進階 $100k 示範）</button>
+          </div>
+          <div id="poolsList" class="pools-grid"></div>
+
+          <hr class="divider" />
+          <h4>新增自訂資金池</h4>
+          <form id="formCreatePool" class="form-grid compact-grid">
+            <label><span>池名稱</span><input name="name" required placeholder="例如：Wheel 專用池" /></label>
+            <label><span>模式</span>
+              <select name="pool_mode">
+                <option value="INDEPENDENT">獨立資金池（不互借）</option>
+                <option value="SHARED">共用母池分池（合計 ≤100%）</option>
+              </select>
+            </label>
+            <label><span>母池（僅共用模式）</span><select name="parent_pool_id" id="selParentPool"><option value="">無（獨立母池）</option></select></label>
+            <label><span>本金 ($)</span><input name="initial_capital" type="number" step="100" value="10000" /></label>
+            <label><span>固定現金緩衝 ($)</span><input name="cash_buffer" type="number" step="100" value="0" /></label>
+            <label><span>分配比例 (0–1)</span><input name="allocation_pct" type="number" step="0.05" value="1.0" /></label>
+            <label><span>每週新增上限比例 (選填)</span><input name="weekly_limit_pct" type="number" step="0.005" placeholder="例 0.125" /></label>
+            <label><span>配置基數</span>
+              <select name="basis_mode">
+                <option value="FIXED">固定本金</option>
+                <option value="REALIZED">已實現盈虧</option>
+                <option value="DYNAMIC">舊表動態</option>
+              </select>
+            </label>
+            <label><span>單筆最大虧損額 $（選填）</span><input name="max_single_trade_amount" type="number" step="50" placeholder="選填" /></label>
+            <div class="form-submit-cell"><button class="btn btn-primary" type="submit">建立資金池</button></div>
+          </form>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <h3>倉位試算機（Position Sizer）</h3>
+          </div>
+          <form id="formSizer" class="form-grid compact-grid">
+            <label><span>目標資金池</span><select id="szPool" name="pool_id"></select></label>
+            <label><span>想開組數 Sets</span><input name="requested_sets" type="number" min="1" value="2" /></label>
+            <label><span>每組保守預留 ($)</span><input name="reserve_per_set" type="number" step="10" value="500" /></label>
+            <label><span>每組最壞虧損（未計費 $）</span><input name="worst_loss_per_set_ex_fees" type="number" step="10" value="400" /></label>
+            <label><span>每組費用 ($)</span><input name="fee_per_set" type="number" step="0.01" value="1.30" /></label>
+            <label><span>固定單筆費（非線性測試 $）</span><input name="fixed_ticket_fee" type="number" step="0.01" value="0" /></label>
+            <label><span>標的 Symbol</span><input name="symbol" value="XSP" /></label>
+            <label class="checkbox-row"><input type="checkbox" name="is_non_standard_or_unbounded" /><span>屬裸賣／跨期／非標準合約</span></label>
+            <div class="form-submit-cell"><button class="btn btn-primary" type="submit">試算交易前後餘額與上限</button></div>
+          </form>
+          <div id="sizerOutput" class="sizer-output"></div>
+
+          <hr class="divider" />
+          <h4>更新券商參考數字（原名＋來源＋時間）與出入金紀錄</h4>
+          <form id="formBrokerMetrics" class="form-grid compact-grid">
+            <label><span>Net Liquidation Value</span><input name="nlv" type="number" step="0.01" placeholder="留空顯示未知" /></label>
+            <label><span>Available Funds</span><input name="available_funds" type="number" step="0.01" placeholder="留空顯示未知" /></label>
+            <label><span>Buying Power</span><input name="buying_power" type="number" step="0.01" placeholder="留空顯示未知" /></label>
+            <label><span>Excess Liquidity</span><input name="excess_liquidity" type="number" step="0.01" placeholder="留空顯示未知" /></label>
+            <label><span>來源</span><input name="source" value="手動抄錄 IBKR/moomoo" /></label>
+            <div class="form-submit-cell"><button class="btn btn-secondary" type="submit">儲存券商數字</button></div>
+          </form>
+
+          <form id="formCashEntry" class="form-grid compact-grid" style="margin-top:12px;">
+            <label><span>現金流水類型</span>
+              <select name="entry_type">
+                <option value="DEPOSIT">入金 Deposit</option>
+                <option value="WITHDRAWAL">出金 Withdrawal</option>
+                <option value="INTERNAL_TRANSFER">內部調撥 Transfer</option>
+                <option value="DIVIDEND">股息 Dividend</option>
+                <option value="INTEREST">利息 Interest</option>
+              </select>
+            </label>
+            <label><span>金額 ($)</span><input name="amount" type="number" step="0.01" required /></label>
+            <label><span>幣別</span><input name="currency" value="USD" /></label>
+            <label><span>備註</span><input name="description" placeholder="不計入交易績效" /></label>
+            <div class="form-submit-cell"><button class="btn btn-outline" type="submit">記帳面現金流水</button></div>
+          </form>
+        </section>
+      </div>
+    </main>
+
+    <!-- TAB 4: COURSE COVERAGE S01-S14 & L1-L8 RULE CARDS -->
+    <main id="tab-strategies" class="tab-panel">
+      <section class="card">
+        <div class="card-head">
+          <h3>導師版 Excel 逐格覆蓋（S01–S14｜工作表1 C3–F10）＋補充範本</h3>
+        </div>
+        <div id="strategyCoverageList" class="coverage-grid"></div>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <h3>第 1–8 堂課堂規則與個人 SOP 卡（僅作提醒，非自動訊號；入場保存快照）</h3>
+        </div>
+        <div id="ruleCardsList" class="rules-grid"></div>
+      </section>
+    </main>
+
+    <!-- TAB 5: CALENDAR, STATEMENTS & DUAL-TIER REVIEW -->
+    <main id="tab-calendar" class="tab-panel">
+      <div class="split-layout">
+        <section class="card">
+          <div class="card-head wrap-head">
+            <h3>已實現盈虧月曆與月結表</h3>
+            <div class="inline-controls">
+              <label>年份 <input id="calYear" type="number" value="2026" style="width:84px;" /></label>
+              <button id="btnRefreshCal" class="btn btn-small" type="button">重新整理</button>
+            </div>
+          </div>
+          <div id="calendarSummary" class="calendar-summary"></div>
+          <div id="monthlyStatementTable"></div>
+          <h4 style="margin-top:16px;">按首次開倉月份（First Open Month）分析</h4>
+          <div id="firstOpenMonthTable"></div>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <h3>雙層覆盤統計（完整交易層 vs 整段 Roll／Wheel 層）</h3>
+          </div>
+          <p class="muted-note">只以已完成交易計算勝率，分批平倉絕不重複計作多次勝利；欠每日權益時標註「已實現曲線回撤」；出入金不計績效。</p>
+          <div id="reviewTiers"></div>
+          <h4 style="margin-top:16px;">分組對比（懶人／進階、標的、策略、入場 |Delta|、DTE、SOP）</h4>
+          <div id="reviewComparisons"></div>
+        </section>
+      </div>
+    </main>
+
+    <!-- TAB 6: IMPORT, RECONCILE, EXPORT & RESTORE -->
+    <main id="tab-importexport" class="tab-panel">
+      <div class="split-layout">
+        <section class="card">
+          <div class="card-head wrap-head">
+            <h3>匯入成交（通用 CSV／IBKR Flex／富途 moomoo 映射）</h3>
+            <button id="btnLoadDemoCsv" class="btn btn-secondary btn-small" type="button">載入 T01–T03 測試 CSV</button>
+          </div>
+          <div class="form-grid compact-grid">
+            <label>
+              <span>格式（未宣稱直連券商 API）</span>
+              <select id="impFormat">
+                <option value="GENERIC_CSV">通用範本 CSV（T01–T03）</option>
+                <option value="IBKR_FLEX">IBKR Flex 成交明細 CSV</option>
+                <option value="FUTU_CSV">富途／moomoo 可映射 CSV</option>
+              </select>
+            </label>
+            <label>
+              <span>匯入至資金池</span>
+              <select id="impPool"></select>
+            </label>
+          </div>
+          <label style="display:block; margin-top:8px;">
+            <span>貼上 CSV 內容或選擇檔案</span>
+            <input id="impFile" type="file" accept=".csv,.txt" style="margin:6px 0;" />
+            <textarea id="impCsvText" rows="6" class="mono-textarea" placeholder="account,execution_id,trade_id,time_iso,symbol,expiry,structure,action,net_type,price,sets,multiplier,total_fees_usd"></textarea>
+          </label>
+          <div class="btn-row">
+            <button id="btnPreviewImport" class="btn btn-secondary" type="button">1. 預覽匯入（查重複／衝突／錯誤）</button>
+            <button id="btnCommitImport" class="btn btn-primary" type="button">2. 確認寫入帳本</button>
+          </div>
+          <div id="importPreviewArea"></div>
+
+          <h4 style="margin-top:16px;">匯入批次紀錄（支援整批撤銷與重新匯入）</h4>
+          <div id="importBatchesList"></div>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <h3>每日對帳、安全匯出與版本化 JSON 還原</h3>
+          </div>
+          <form id="formReconcile" class="form-grid compact-grid">
+            <label><span>對帳日期 (NY)</span><input name="reconcile_date" type="date" /></label>
+            <label><span>券商帳面現金 ($)</span><input name="broker_cash" type="number" step="0.01" placeholder="選填" /></label>
+            <label><span>券商累計費用 ($)</span><input name="broker_fees" type="number" step="0.01" placeholder="選填" /></label>
+            <label><span>券商已實現盈虧 ($)</span><input name="broker_realized_pnl" type="number" step="0.01" placeholder="選填" /></label>
+            <div class="form-submit-cell"><button class="btn btn-secondary" type="submit">執行每日對帳</button></div>
+          </form>
+          <div id="reconcileOutput"></div>
+
+          <hr class="divider" />
+          <h4>匯出與備份（CSV 防公式注入＋版本化 JSON）</h4>
+          <div class="btn-row">
+            <button id="btnExportCsv" class="btn btn-outline" type="button">匯出 UTF-8 CSV</button>
+            <button id="btnExportJson" class="btn btn-outline" type="button">匯出版本化 JSON 備份</button>
+            <button id="btnManualBackup" class="btn btn-secondary" type="button">建立 SQLite 還原點</button>
+          </div>
+
+          <h4 style="margin-top:16px;">由版本化 JSON 還原（先預覽再確認）</h4>
+          <textarea id="restoreJsonText" rows="5" class="mono-textarea" placeholder="貼上版本化 JSON 備份內容…"></textarea>
+          <div class="btn-row">
+            <button id="btnPreviewRestore" class="btn btn-secondary" type="button">預覽還原差異</button>
+            <button id="btnCommitRestore" class="btn btn-danger" type="button">確認還原並自動備份現況</button>
+          </div>
+          <div id="restoreOutput"></div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <!-- MODAL OVERLAY (Open Trade, Close Preview/Confirm, Roll, Settle, KPI Formula, Timeline) -->
+  <div id="modalBackdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-dialog">
+      <div class="modal-head">
+        <h3 id="modalTitle">視窗</h3>
+        <button id="modalClose" class="btn btn-small" type="button">✕ 關閉</button>
+      </div>
+      <div id="modalBody" class="modal-body"></div>
+    </div>
+  </div>
+
+  <script type="module" src="/static/js/app.js"></script>
+</body>
+</html>

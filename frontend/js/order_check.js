@@ -16,6 +16,10 @@ let ocDebounceTimer = null;
 let legsEditorGen = 0;
 let ocAbortCtrl = null;
 let lastOcrParsed = null;
+let ocrParseGen = 0;
+let ocrAbortCtrl = null;
+let ocrImageSig = '';
+let ocrMaskApplied = false;
 
 const FIELD_HELP = {
   intent: {
@@ -170,7 +174,7 @@ export function clearOrderCheckVerification(reason = '', opts = {}) {
     });
   }
   if (clearQuotes) {
-    ['ocCurrentClosePrice', 'ocSpotRef'].forEach((id) => {
+    ['ocCurrentClosePrice', 'ocSpotRef', 'ocCollarCallEntryCredit', 'ocCollarPutEntryDebit', 'ocCollarPutClosePrice', 'ocCollarCallClosePrice'].forEach((id) => {
       const el = document.getElementById(id);
       if (el && el.value) {
         hadVal = true;
@@ -229,8 +233,9 @@ export function initOrderCheck(strategies, onSendToTrade, healthInfo = null, get
   // Bind immediate stale-clearing + recalculation on ALL inputs & selects
   const watchedIds = [
     'ocIntent', 'ocMode', 'ocSymbol', 'ocNetType', 'ocPrice', 'ocSets', 'ocMult', 'ocFees',
-    'ocCustomTpPct', 'ocTargetNetDollars', 'ocDebitMode', 'ocCollarCloseMode', 'ocTick', 'ocTickCustom',
-    'ocCurrentClosePrice', 'ocPriceSource', 'ocIncludeFees',
+    'ocCustomTpPct', 'ocTargetNetDollars', 'ocDebitMode', 'ocCollarCloseMode',
+    'ocCollarCallEntryCredit', 'ocCollarPutEntryDebit', 'ocCollarPutClosePrice', 'ocCollarCallClosePrice',
+    'ocTick', 'ocTickCustom', 'ocCurrentClosePrice', 'ocPriceSource', 'ocIncludeFees',
     'ocVerifiedCash', 'ocVerifiedShares', 'ocReserveFloor', 'ocSettlementSession', 'ocSpotRef',
     'gkSpot', 'gkStrike', 'gkDte', 'gkIv', 'gkRate',
   ];
@@ -248,15 +253,29 @@ export function initOrderCheck(strategies, onSendToTrade, healthInfo = null, get
         if (curSym !== lastOrderCheckSymbol) {
           lastOrderCheckSymbol = curSym;
           clearOrderCheckVerification('標的已切換');
-          const sessEl = document.getElementById('ocSettlementSession');
-          if (sessEl && curSym === 'XSP' && sessEl.value === 'AM') {
-            // Do not silently hide user's AM selection if they explicitly chose AM, only clear unrelated stale session on non-XSP switch
-          }
         }
       }
       if (id === 'ocNetType') {
         const cc = document.getElementById('ocCurrentClosePrice');
         if (cc && cc.value) cc.value = '';
+      }
+      if (id === 'ocCollarCloseMode') {
+        // Issue A: Switching Collar close scope IMMEDIATELY clears stale close prices & old P&L!
+        ['ocCurrentClosePrice', 'ocCollarPutClosePrice', 'ocCollarCallClosePrice'].forEach((cid) => {
+          const cel = document.getElementById(cid);
+          if (cel && cel.value) cel.value = '';
+        });
+        syncCollarSubFields(true);
+      }
+      if (id === 'ocMult') {
+        // Only sync global ocMult to option legs when all option legs currently share a single uniform multiplier
+        const newM = (el.value || '').trim();
+        const optM = new Set(ocLegs.filter((l) => l.asset_class !== 'STOCK').map((l) => String(l.multiplier || '100')));
+        if (optM.size <= 1) {
+          ocLegs.forEach((l) => {
+            if (l.asset_class !== 'STOCK') l.multiplier = newM;
+          });
+        }
       }
       markDirtyAndSchedule();
     };
@@ -526,14 +545,26 @@ function renderLegsEditor() {
   renderGreeksLegIvs(false);
 }
 
+function syncCollarSubFields(isCollar) {
+  const modeWrap = document.getElementById('ocCollarModeWrap');
+  const modeVal = document.getElementById('ocCollarCloseMode')?.value || 'CLOSE_ALL_OPTIONS';
+  const isCallOnly = isCollar && modeVal === 'BUY_BACK_CALL_ONLY';
+  const isAllOpts = isCollar && modeVal === 'CLOSE_ALL_OPTIONS';
+  modeWrap?.classList.toggle('hidden', !isCollar);
+  document.getElementById('ocCollarCallEntryWrap')?.classList.toggle('hidden', !isCallOnly);
+  document.getElementById('ocCollarPutEntryWrap')?.classList.toggle('hidden', !isCallOnly);
+  document.getElementById('ocCollarPutCloseWrap')?.classList.toggle('hidden', !isAllOpts);
+  document.getElementById('ocCollarCallCloseWrap')?.classList.toggle('hidden', !isAllOpts);
+}
+
 function collectOrderCheckPayload() {
-  // Issue 04 FIX: NEVER silently default empty symbol/sets/mult/price! Send raw trimmed values for strict validation.
+  // Issue 04 & Issue D FIX: NEVER silently default empty fields OR overwrite per-leg multipliers (e.g. 50 vs 100)!
   const sym = (document.getElementById('ocSymbol').value || '').trim().toUpperCase();
   const mult = (document.getElementById('ocMult').value || '').trim();
   const legs = ocLegs.map((l) => ({
     ...l,
     symbol: sym,
-    multiplier: l.asset_class === 'STOCK' ? '1' : mult,
+    multiplier: l.asset_class === 'STOCK' ? '1' : (l.multiplier !== undefined && l.multiplier !== null && String(l.multiplier).trim() !== '' ? String(l.multiplier).trim() : mult),
     open_action: l.asset_class === 'STOCK' ? l.side : (l.side === 'SELL' ? 'STO' : 'BTO'),
   }));
 
@@ -594,6 +625,10 @@ function collectOrderCheckPayload() {
     custom_tp_pct: document.getElementById('ocCustomTpPct').value || null,
     debit_mode: document.getElementById('ocDebitMode').value,
     collar_close_mode: document.getElementById('ocCollarCloseMode')?.value || 'CLOSE_ALL_OPTIONS',
+    collar_short_call_entry_credit: document.getElementById('ocCollarCallEntryCredit')?.value || null,
+    collar_long_put_entry_debit: document.getElementById('ocCollarPutEntryDebit')?.value || null,
+    collar_put_close_price: document.getElementById('ocCollarPutClosePrice')?.value || null,
+    collar_call_close_price: document.getElementById('ocCollarCallClosePrice')?.value || null,
     current_close_price: document.getElementById('ocCurrentClosePrice').value || null,
     spot_price: document.getElementById('ocSpotRef').value || gkSpot || null,
     price_source: document.getElementById('ocPriceSource').value,
@@ -676,12 +711,9 @@ export async function runOrderCheck(seq = ocReqSeq) {
     const ic = res.intent_check || {};
     const safety = res.safety;
 
-    // Show/hide S13 Collar close-scope selector
-    const collarWrap = document.getElementById('ocCollarModeWrap');
-    if (collarWrap) {
-      const isCollar = rec.strategy_code === 'S13' || Boolean(tp?.combo_close_summary?.is_collar);
-      collarWrap.classList.toggle('hidden', !isCollar);
-    }
+    // Show/hide S13 Collar close-scope selector & contextual sub-fields
+    const isCollar = rec.strategy_code === 'S13' || Boolean(tp?.combo_close_summary?.is_collar);
+    syncCollarSubFields(isCollar);
 
     let html = renderSafetyBanner(safety);
 
@@ -940,7 +972,11 @@ export async function runOrderCheck(seq = ocReqSeq) {
           <div class="closing-legs-list" id="ocClosingLegsList">${closingLegsRows}</div>
           <div class="combo-close-summary" id="ocComboCloseSummary">
             <div><strong>組合平倉收付方向：</strong>${esc(cs.close_cashflow_direction || tpObj.closing_action)}</div>
-            <div><strong>開倉組合報價（每組 / 全單 ${esc(cs.sets || payload.sets)} 組）：</strong><span class="mono">每股 $${esc(cs.entry_per_share_quote || payload.price)}｜每組 ${fmtUsd(cs.entry_per_set_amount)}｜全單 ${fmtUsd(cs.entry_full_order_amount)}</span></div>
+            ${cs.entry_per_share_quote !== null && cs.entry_per_share_quote !== undefined ? `
+              <div><strong>對應開倉報價（每組 / 全單 ${esc(cs.sets || payload.sets)} 組）：</strong><span class="mono">每股 $${esc(cs.entry_per_share_quote)}｜每組 ${fmtUsd(cs.entry_per_set_amount)}｜全單 ${fmtUsd(cs.entry_full_order_amount)}</span></div>
+            ` : `
+              <div class="muted-note">單腿開倉實收未填寫（無法從整組領口淨價反推），已暫停單腿目標價與盈虧推算。</div>
+            `}
             ${refTarget && refTarget.limit_price_per_share !== null ? `
               <div><strong>組合參考平倉價（${esc(refTarget.target_pct)}% 止賺）：</strong><span class="mono">每股 $${esc(refTarget.limit_price_per_share)}｜全單平倉總收付 ${fmtUsd(refTarget.total_close_cashflow, true)}</span></div>
             ` : ''}
@@ -972,16 +1008,17 @@ export async function runOrderCheck(seq = ocReqSeq) {
           <span class="tag tag-neutral">價位 Tick: ${esc(tp.tick_size || '未知')}</span>
         </div>
         ${tp.target_scope_label ? `<div class="alert-item" style="margin:6px 0;font-size:12.5px;"><strong>${esc(tp.target_scope_label)}</strong></div>` : ''}
+        ${tp.entry_consistency_note ? `<div class="alert-item warn" style="margin:6px 0;font-size:12.5px;">${esc(tp.entry_consistency_note)}</div>` : ''}
         <div style="margin:6px 0;">
-          <div class="kv-row"><span>${esc(ls.entry_direction || '開倉實收／實付')}</span><strong class="mono">${fmtUsd(ls.entry_total_cashflow, true)}</strong></div>
+          <div class="kv-row"><span>${esc(ls.entry_direction || '開倉實收／實付')}</span><strong class="mono">${ls.entry_total_cashflow !== null && ls.entry_total_cashflow !== undefined ? fmtUsd(ls.entry_total_cashflow, true) : '未填寫（不反推）'}</strong></div>
           ${ls.current_close_price_invalid ? `
             <div class="alert-item danger" id="invalidClosePriceAlert" style="margin:6px 0;">⚠️ ${esc(ls.current_close_price_warning)}</div>
           ` : `
-            <div class="kv-row"><span>目前平倉成本 / 現值</span><span class="mono">${ls.current_close_cost !== null && ls.current_close_cost !== undefined ? `${fmtUsd(ls.current_close_cost)}（每股 $${esc(ls.current_close_price)}）` : '未輸入目前平倉市價'}</span></div>
+            <div class="kv-row"><span>目前平倉成本 / 現金流</span><span class="mono">${ls.current_close_cashflow !== null && ls.current_close_cashflow !== undefined ? `<strong>${fmtUsd(ls.current_close_cashflow, true)}</strong>（每股 $${esc(ls.current_close_price)}）` : (ls.current_close_cost !== null && ls.current_close_cost !== undefined ? `${fmtUsd(ls.current_close_cost)}（每股 $${esc(ls.current_close_price)}）` : '未輸入目前平倉市價')}</span></div>
             ${ls.current_gross_pnl !== null && ls.current_gross_pnl !== undefined ? `
-              <div class="kv-row"><span>目前未扣費毛利（毛利率）</span><strong class="mono ${pnlClass(ls.current_gross_pnl)}">毛利 ${fmtUsd(ls.current_gross_pnl, true)}（毛利率 ${esc(ls.current_gross_profit_pct || '—')}%）</strong></div>
-              <div class="kv-row"><span>目前扣費後淨利（淨利率）</span><strong class="mono ${pnlClass(ls.current_net_pnl)}">淨利 ${fmtUsd(ls.current_net_pnl, true)}（淨利率 ${esc(ls.current_net_profit_pct || '—')}%）</strong></div>
-              <div class="muted-note" style="margin-bottom:4px;">百分比計算分母：${esc(ls.profit_pct_denominator_label || '')}</div>
+              <div class="kv-row"><span>目前未扣費毛利${ls.current_gross_profit_pct ? '（毛利率）' : ''}</span><strong class="mono ${pnlClass(ls.current_gross_pnl)}">毛利 ${fmtUsd(ls.current_gross_pnl, true)}${ls.current_gross_profit_pct ? `（毛利率 ${esc(ls.current_gross_profit_pct)}%）` : ''}</strong></div>
+              <div class="kv-row"><span>目前扣費後淨利${ls.current_net_profit_pct ? '（淨利率）' : ''}</span><strong class="mono ${pnlClass(ls.current_net_pnl)}">淨利 ${fmtUsd(ls.current_net_pnl, true)}${ls.current_net_profit_pct ? `（淨利率 ${esc(ls.current_net_profit_pct)}%）` : ''}</strong></div>
+              ${ls.profit_pct_denominator_label ? `<div class="muted-note" style="margin-bottom:4px;">百分比計算分母：${esc(ls.profit_pct_denominator_label)}</div>` : ''}
             ` : ''}
           `}
           ${ls.option_only_scope ? `
@@ -1093,7 +1130,51 @@ export async function runOrderCheck(seq = ocReqSeq) {
 function initScreenshotAndOcr() {
   const fileEl = document.getElementById('ssFile');
   const canvas = document.getElementById('ssCanvas');
+  const ocrTextEl = document.getElementById('ssOcrText');
+  const brokerEl = document.getElementById('ssBroker');
+  const afterHoursEl = document.getElementById('ssAfterHours');
+  const applyBtn = document.getElementById('btnApplyOcrToCheck');
   let loadedImg = null;
+
+  const currentOcrInputSig = () => JSON.stringify({
+    raw: (ocrTextEl?.value || '').trim(),
+    broker: brokerEl?.value || 'AUTO',
+    afterHours: Boolean(afterHoursEl?.checked),
+    imageSig: ocrImageSig,
+    maskApplied: ocrMaskApplied,
+  });
+
+  const invalidateOcrPreview = (reason = '輸入已修改') => {
+    ocrParseGen += 1;
+    if (ocrAbortCtrl) {
+      try { ocrAbortCtrl.abort(); } catch (_) {}
+      ocrAbortCtrl = null;
+    }
+    const hadPreview = Boolean(lastOcrParsed) || !document.getElementById('ssVerifyBox')?.classList.contains('hidden');
+    lastOcrParsed = null;
+    if (applyBtn) applyBtn.disabled = true;
+
+    ['ocrSym', 'ocrExp', 'ocrStrike', 'ocrRight', 'ocrSide', 'ocrQty', 'ocrAvg', 'ocrBidAsk', 'ocrNetType', 'ocrMult'].forEach((id) => {
+      const el = document.getElementById(id);
+      if (el) el.value = '';
+    });
+    const legsBox = document.getElementById('ocrLegsPreview');
+    if (legsBox) legsBox.innerHTML = '';
+    const incAlert = document.getElementById('ocrIncompleteAlert');
+    if (incAlert && hadPreview) {
+      incAlert.textContent = `⏳ ${reason}：舊預覽已即時作廢，請重新按「本機解析至核對畫面」再逐腿確認。`;
+      incAlert.classList.remove('hidden');
+    }
+  };
+
+  if (applyBtn) applyBtn.disabled = true;
+
+  // Issue C: Any change to source text, paste, broker format, after-hours flag, image, or mask IMMEDIATELY invalidates old preview!
+  ['input', 'change', 'paste'].forEach((evt) => {
+    ocrTextEl?.addEventListener(evt, () => invalidateOcrPreview('截圖文字已修改'));
+  });
+  brokerEl?.addEventListener('change', () => invalidateOcrPreview('券商格式已切換'));
+  afterHoursEl?.addEventListener('change', () => invalidateOcrPreview('行情口徑已修改'));
 
   const drawBase = () => {
     if (!loadedImg) return;
@@ -1106,12 +1187,19 @@ function initScreenshotAndOcr() {
 
   fileEl.addEventListener('change', () => {
     const f = fileEl.files && fileEl.files[0];
-    if (!f) return;
+    ocrImageSig = f ? `${f.name}:${f.size}:${f.lastModified}` : '';
+    ocrMaskApplied = false;
+    invalidateOcrPreview('已切換截圖圖片');
+    if (!f) {
+      loadedImg = null;
+      canvas.classList.add('hidden');
+      return;
+    }
     const img = new Image();
     img.onload = () => {
       loadedImg = img;
       drawBase();
-      showToast('已於本機載入截圖（絕不外傳第三方），可一鍵遮罩帳號並用下方 OCR 核對');
+      showToast('已於本機載入截圖（絕不外傳第三方），舊預覽已清空，請重新解析');
     };
     img.src = URL.createObjectURL(f);
   });
@@ -1124,33 +1212,55 @@ function initScreenshotAndOcr() {
     ctx.fillStyle = '#38bdf8';
     ctx.font = 'bold 20px sans-serif';
     ctx.fillText('已遮罩帳號與敏感資訊（僅本機預覽）', 18, 36);
+    ocrMaskApplied = true;
+    invalidateOcrPreview('圖片遮罩狀態已更新');
   });
 
-  document.getElementById('btnClearMask').addEventListener('click', drawBase);
+  document.getElementById('btnClearMask').addEventListener('click', () => {
+    drawBase();
+    ocrMaskApplied = false;
+    invalidateOcrPreview('圖片遮罩已重設');
+  });
 
   document.getElementById('btnOcrSample')?.addEventListener('click', () => {
-    document.getElementById('ssOcrText').value = [
-      "NVDA Dec31'26 155/145 Bull Put",
-      "Sell 1 Dec31'26 155 Put (100)",
-      "Buy 1 Dec31'26 145 Put (100)",
+    invalidateOcrPreview('已載入新範例文字');
+    ocrTextEl.value = [
+      'NVDA Dec31\u201926 155/145 Bull Put',
+      'Sell 1 Dec31\u201926 155 Put (100)',
+      'Buy 1 Dec31\u201926 145 Put (100)',
       'Bid 8.00 Ask 11.95 Last 8.70',
     ].join('\n');
-    showToast('已填入多腿範例文字，請按「本機解析至核對畫面」');
+    showToast('已填入多腿範例文字（含 iPhone Live Text 彎撇號），請按「本機解析至核對畫面」');
   });
 
   document.getElementById('btnParseOcrLocal').addEventListener('click', async () => {
-    const raw = (document.getElementById('ssOcrText').value || '').trim();
-    if (!raw) return showToast('請先貼上截圖文字或 iPhone Live Text 複製文字', true);
+    const raw = (ocrTextEl.value || '').trim();
+    if (!raw) {
+      invalidateOcrPreview('文字已清空');
+      return showToast('請先貼上截圖文字或 iPhone Live Text 複製文字', true);
+    }
+    const reqGen = ++ocrParseGen;
+    const reqSig = currentOcrInputSig();
+    if (ocrAbortCtrl) {
+      try { ocrAbortCtrl.abort(); } catch (_) {}
+    }
+    ocrAbortCtrl = new AbortController();
+    if (applyBtn) applyBtn.disabled = true;
+
     try {
       const res = await api('/api/ocr/parse-text', {
         method: 'POST',
+        signal: ocrAbortCtrl.signal,
         body: {
           raw_text: raw,
-          broker_hint: document.getElementById('ssBroker').value,
-          is_after_hours: document.getElementById('ssAfterHours').checked,
+          broker_hint: brokerEl.value,
+          is_after_hours: afterHoursEl.checked,
         },
       });
-      lastOcrParsed = res;
+      // Issue C: Reject slow/stale async response if input or generation changed in the meantime!
+      if (reqGen !== ocrParseGen || currentOcrInputSig() !== reqSig) return;
+
+      lastOcrParsed = { ...res, _gen: reqGen, _sig: reqSig };
       const f = res.fields || {};
       const legs = res.legs || [];
       document.getElementById('ocrSym').value = f.symbol || '';
@@ -1169,23 +1279,25 @@ function initScreenshotAndOcr() {
       const legsBox = document.getElementById('ocrLegsPreview');
       if (legsBox) {
         legsBox.innerHTML = legs.length
-          ? legs.map((l, i) => `
-              <div class="closing-leg-row">
-                <div class="closing-leg-main">
-                  <strong>第 ${i + 1} 腿</strong>
-                  <span>${esc(l.symbol || f.symbol || '?')}</span>
-                  <span class="mono">${esc(l.expiry || '未識別日期')}</span>
-                  <span class="tag ${l.side === 'SELL' ? 'tag-credit' : 'tag-debit'}">${esc(l.side === 'SELL' ? 'SELL 賣出' : 'BUY 買入')}</span>
-                  <span class="mono">${esc(l.strike || '?')} ${esc(l.right || '?')}</span>
+          ? legs.map((l, i) => {
+              const multFlag = l.multiplier && l.multiplier !== '100';
+              return `
+                <div class="closing-leg-row" style="${multFlag || res.multiplier_conflict ? 'border-color:var(--danger);' : ''}">
+                  <div class="closing-leg-main">
+                    <strong>第 ${i + 1} 腿</strong>
+                    <span>${esc(l.symbol || f.symbol || '?')}</span>
+                    <span class="mono">${esc(l.expiry || '未識別／無效日期')}</span>
+                    <span class="tag ${l.side === 'SELL' ? 'tag-credit' : 'tag-debit'}">${esc(l.side === 'SELL' ? 'SELL 賣出' : 'BUY 買入')}</span>
+                    <span class="mono">${esc(l.strike || '?')} ${esc(l.right || '?')}</span>
+                  </div>
+                  <span class="${multFlag || res.multiplier_conflict ? 'tag tag-danger' : 'closing-leg-qty'} mono">× ${esc(l.ratio || '1')} 張 (${esc(l.multiplier || '?')})</span>
                 </div>
-                <span class="closing-leg-qty mono">× ${esc(l.ratio || '1')} 張 (${esc(l.multiplier || '100')})</span>
-              </div>
-            `).join('')
+              `;
+            }).join('')
           : '<div class="alert-item danger">未能解析出任何完整期權腿，請檢查文字格式。</div>';
       }
 
       const incAlert = document.getElementById('ocrIncompleteAlert');
-      const applyBtn = document.getElementById('btnApplyOcrToCheck');
       if (incAlert) {
         if (res.incomplete_warning) {
           incAlert.textContent = `🛑 ${res.incomplete_warning}`;
@@ -1202,15 +1314,22 @@ function initScreenshotAndOcr() {
       document.getElementById('ssVerifyBox').classList.remove('hidden');
       showToast(res.can_apply
         ? `本機解析完成（共 ${legs.length} 條腿）！未確認成交價已保持空白，請逐腿核對`
-        : '偵測到不完整多腿文字，已阻止套入單腿，請檢查紅字提示', !res.can_apply);
+        : '偵測到不完整、日期錯誤或乘數衝突，已阻止套入，請檢查紅字提示', !res.can_apply);
     } catch (err) {
+      if (err && err.name === 'AbortError') return;
+      if (reqGen !== ocrParseGen) return;
       showToast(err.message, true);
     }
   });
 
-  document.getElementById('btnApplyOcrToCheck').addEventListener('click', () => {
-    if (lastOcrParsed && !lastOcrParsed.can_apply) {
-      return showToast('未能確認完整多腿組合，已阻止套入單腿！', true);
+  applyBtn.addEventListener('click', () => {
+    // Issue C: Double-verify generation & live source match before applying!
+    if (!lastOcrParsed || lastOcrParsed._gen !== ocrParseGen || lastOcrParsed._sig !== currentOcrInputSig()) {
+      invalidateOcrPreview('來源內容已變動');
+      return showToast('輸入文字／設定已修改，舊預覽已作廢，請先重新解析再套入！', true);
+    }
+    if (!lastOcrParsed.can_apply || lastOcrParsed.multiplier_conflict || lastOcrParsed.date_error) {
+      return showToast('未能確認完整組合、日期有歧義或乘數不一致，已阻止套入！', true);
     }
     const sym = document.getElementById('ocrSym').value.trim().toUpperCase();
     const exp = document.getElementById('ocrExp').value;
@@ -1222,12 +1341,20 @@ function initScreenshotAndOcr() {
     const nt = document.getElementById('ocrNetType').value;
     const mult = document.getElementById('ocrMult').value;
 
-    const parsedLegs = (lastOcrParsed && Array.isArray(lastOcrParsed.legs) && lastOcrParsed.legs.length > 0)
+    const parsedLegs = (Array.isArray(lastOcrParsed.legs) && lastOcrParsed.legs.length > 0)
       ? lastOcrParsed.legs
       : null;
 
     if (!parsedLegs && (!strike || !right || !side || !exp)) {
       return showToast('請先喺核對畫面補齊到期日、Strike、Call/Put 同 Buy/Sell', true);
+    }
+
+    // Issue D: Guard per-leg multipliers even if user edited fields manually
+    if (parsedLegs) {
+      const mSet = new Set(parsedLegs.map((l) => String(l.multiplier || mult || '100')));
+      if (mSet.size > 1) {
+        return showToast('各腿乘數不一致，已阻止套入標準價差！', true);
+      }
     }
 
     legsEditorGen += 1;
@@ -1238,7 +1365,7 @@ function initScreenshotAndOcr() {
       syncXspSettlementHint();
     }
     if (nt) document.getElementById('ocNetType').value = nt;
-    // Issue 03: NEVER fabricate fill price from Bid/Ask/Last! Leave ocPrice blank if no actual fill price!
+    // NEVER fabricate fill price from Bid/Ask/Last! Leave ocPrice blank if no actual fill price!
     document.getElementById('ocPrice').value = avg || '';
     if (qty) document.getElementById('ocSets').value = qty;
     if (mult) document.getElementById('ocMult').value = mult;

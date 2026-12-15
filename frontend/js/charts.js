@@ -12,6 +12,11 @@ export function renderPayoffChart(canvas, readoutEl, curve, breakevens = []) {
   currentBreakevens = (breakevens || []).map(Number);
 
   drawChart(canvas, null);
+  if (readoutEl) {
+    readoutEl.textContent = currentCurve.length
+      ? '已完成更新 — 拖動或點擊圖表檢視任意股價 S 之盈虧'
+      : '此結構無單一到期損益圖（跨期或計算已阻止）';
+  }
 
   if (!canvas._bound) {
     canvas._bound = true;

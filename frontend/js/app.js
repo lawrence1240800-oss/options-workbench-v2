@@ -180,7 +180,7 @@ async function refreshHealth() {
   const h = await api('/api/health');
   state.health = h;
   document.getElementById('clockBar').textContent =
-    `紐約時間：${h.times.ny} ｜ Las Vegas：${h.times.las_vegas} ｜ V${h.version || '2.2.1'}（多用戶空間隔離｜無自動下單）`;
+    `紐約時間：${h.times.ny} ｜ Las Vegas：${h.times.las_vegas} ｜ V${h.version || '2.3.0'}（多用戶空間隔離｜無自動下單）`;
 }
 
 async function loadSecurityStatus() {

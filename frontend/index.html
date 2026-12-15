@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <title>Lawrence 期權策略工作台 V2.2.1</title>
+  <title>Lawrence 期權策略工作台 V2.3.0</title>
   <link rel="manifest" href="/static/manifest.webmanifest" />
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
@@ -11,7 +11,7 @@
   <div class="app-shell">
     <!-- Top Safety & Mode Ribbon -->
     <div class="safety-ribbon">
-      <span>🛡️ <strong>Options Workbench V2.2.1</strong>｜僅供個人記錄、研究與模擬，絕不自動落真倉、不連券商下單｜多用戶獨立空間隔離</span>
+      <span>🛡️ <strong>Options Workbench V2.3.0</strong>｜僅供個人記錄、研究與模擬，絕不自動落真倉、不連券商下單｜多用戶獨立空間隔離</span>
       <div class="ribbon-toggles">
         <button id="btnToggleSimple" class="pill-btn active" type="button">簡易模式：開</button>
         <button id="btnToggleTeach" class="pill-btn active" type="button">教學提示：開</button>
@@ -22,7 +22,7 @@
     <header class="top-header">
       <div class="brand-row">
         <div>
-          <h1 class="brand-title">Lawrence 期權策略工作台 <span class="badge-v2">V2.2.1</span></h1>
+          <h1 class="brand-title">Lawrence 期權策略工作台 <span class="badge-v2">V2.3.0</span></h1>
           <div id="clockBar" class="clock-bar">載入時區時間（紐約 ET / Las Vegas PT）…</div>
         </div>
         <div class="header-actions">
@@ -271,6 +271,7 @@
             <button id="btnAddOcLeg" class="btn btn-small" type="button">＋ 加一腿</button>
           </div>
           <div id="ocLegsList" class="legs-editor"></div>
+          <div id="ocValidationInline" class="alerts-list hidden" style="margin-top:8px;"></div>
 
           <!-- Take-Profit Calculator Controls -->
           <div id="tpCalculatorBox" class="pos-card" style="margin-top:12px;">
@@ -331,6 +332,13 @@
                   <option value="LAST">最後成交價 Last（會提醒核對）</option>
                 </select>
               </label>
+              <label id="ocCollarModeWrap" class="hidden">
+                <span>領口平倉口徑（S13 Collar）</span>
+                <select id="ocCollarCloseMode">
+                  <option value="CLOSE_ALL_OPTIONS">平全部期權（保留正股｜賣 Put 將失去下方保護）</option>
+                  <option value="BUY_BACK_CALL_ONLY">只買回 Short Call（保留正股及 Put 保護）</option>
+                </select>
+              </label>
               <label class="checkbox-row">
                 <input id="ocIncludeFees" type="checkbox" />
                 <span>扣費後仍達到指定盈利目標</span>
@@ -373,6 +381,7 @@
                   <option value="AM">AM 開市結算（如月結 SPX / NDX / RUT）</option>
                   <option value="UNKNOWN">未知（要求人工核對最後交易時間）</option>
                 </select>
+                <span id="ocSettlementHint" class="muted-note"></span>
               </label>
               <label>
                 <span>正股現價參考（防將股價當期權金）</span>
@@ -384,12 +393,16 @@
           <details id="advGreeksDetails" class="adv-details">
             <summary>進階模型：Greeks、IV / HV、利率與股息估算（預設收起，欠輸入不猜測）</summary>
             <div class="form-grid compact-grid">
-              <label><span>正股現價 Spot</span><input id="gkSpot" type="number" step="0.01" placeholder="例 595" /></label>
-              <label><span>行使價 Strike</span><input id="gkStrike" type="number" step="0.5" placeholder="例 580" /></label>
-              <label><span>剩餘天數 DTE</span><input id="gkDte" type="number" step="1" placeholder="例 42" /></label>
-              <label><span>隱含波幅 IV（小數，例 0.22 = 22%）</span><input id="gkIv" type="number" step="0.01" placeholder="例 0.22" /></label>
-              <label><span>無風險利率 Rate（預設 0.045）</span><input id="gkRate" type="number" step="0.005" value="0.045" /></label>
+              <label><span>正股現價 Spot</span><input id="gkSpot" type="number" step="0.01" placeholder="例 100" /></label>
+              <label><span>單腿參考行使價 Strike</span><input id="gkStrike" type="number" step="0.5" placeholder="例 100" /></label>
+              <label><span>剩餘天數 DTE</span><input id="gkDte" type="number" step="1" placeholder="例 365" /></label>
+              <label><span>單腿隱含波幅 IV（小數，例 0.20 = 20%）</span><input id="gkIv" type="number" step="0.01" placeholder="例 0.20" /></label>
+              <label><span>無風險利率 Rate（預設 0.045，可填 0）</span><input id="gkRate" type="number" step="0.005" value="0.045" /></label>
               <label><span>歷史波幅 HV / 股息率備註（選填）</span><input id="gkDivNote" type="text" placeholder="選填，如 股息 1.3%" /></label>
+            </div>
+            <div id="gkLegIvsWrap" style="margin-top:8px;">
+              <div class="muted-note" style="margin-bottom:4px;">組合總 Delta 逐腿 IV（選填；多腿組合必須填齊全部期權腿 IV 先計組合總 Delta，否則只顯示上方單腿每單位模型值，絕不以 0 或第一腿代替）：</div>
+              <div id="gkLegIvsList" class="form-grid compact-grid"></div>
             </div>
           </details>
 
@@ -429,7 +442,8 @@
                   <input id="ssAfterHours" type="checkbox" />
                   <span>標示為「收市報價／非即時行情」</span>
                 </label>
-                <div class="form-submit-cell">
+                <div class="form-submit-cell" style="gap:6px;flex-wrap:wrap;">
+                  <button id="btnOcrSample" class="btn btn-small" type="button">試用多腿範例</button>
                   <button id="btnParseOcrLocal" class="btn btn-secondary" type="button">本機解析至核對畫面</button>
                 </div>
               </div>
@@ -437,29 +451,31 @@
               <!-- OCR Verification Staging Form -->
               <div id="ssVerifyBox" class="pos-card hidden" style="margin-top:10px;">
                 <div class="pos-top">
-                  <strong>OCR 核對畫面（請人工核實每個欄位，空白處需自行確認）</strong>
+                  <strong>OCR 核對畫面（請人工核實每一條腿與每個欄位，空白處需自行確認）</strong>
                   <span id="ssQuoteBadge" class="tag tag-warn"></span>
                 </div>
+                <div id="ocrIncompleteAlert" class="alert-item danger hidden" style="margin:8px 0;"></div>
+                <div id="ocrLegsPreview" class="closing-legs-list" style="margin:8px 0;"></div>
                 <div class="form-grid compact-grid">
                   <label><span>Symbol</span><input id="ocrSym" type="text" placeholder="未識別（請填）" /></label>
                   <label><span>Expiration</span><input id="ocrExp" type="date" /></label>
-                  <label><span>Strike</span><input id="ocrStrike" type="number" step="0.5" placeholder="未識別" /></label>
-                  <label><span>Call / Put</span>
+                  <label><span>Strike（首腿）</span><input id="ocrStrike" type="number" step="0.5" placeholder="未識別" /></label>
+                  <label><span>Call / Put（首腿）</span>
                     <select id="ocrRight"><option value="">— 未識別 —</option><option value="PUT">PUT</option><option value="CALL">CALL</option></select>
                   </label>
-                  <label><span>Buy / Sell (Long / Short)</span>
+                  <label><span>Buy / Sell（首腿）</span>
                     <select id="ocrSide"><option value="">— 未識別 —</option><option value="SELL">SELL / SHORT</option><option value="BUY">BUY / LONG</option></select>
                   </label>
                   <label><span>Quantity</span><input id="ocrQty" type="number" step="1" placeholder="未識別" /></label>
-                  <label><span>Average Price ($)</span><input id="ocrAvg" type="number" step="0.01" placeholder="未識別" /></label>
-                  <label><span>Bid / Ask（核對用）</span><input id="ocrBidAsk" type="text" placeholder="未識別" readonly /></label>
+                  <label><span>實際成交均價 Average Price（$｜絕不代入 Bid/Ask/Last）</span><input id="ocrAvg" type="number" step="0.01" placeholder="未填成交價" /></label>
+                  <label><span>Bid / Ask / Last（僅供核對）</span><input id="ocrBidAsk" type="text" placeholder="未識別" readonly /></label>
                   <label><span>Net Credit / Debit</span>
                     <select id="ocrNetType"><option value="">— 未識別 —</option><option value="CREDIT">CREDIT</option><option value="DEBIT">DEBIT</option></select>
                   </label>
                   <label><span>Multiplier</span><input id="ocrMult" type="number" step="1" placeholder="未識別" /></label>
                 </div>
                 <div class="btn-row">
-                  <button id="btnApplyOcrToCheck" class="btn btn-primary" type="button">核對無誤，填入安全核對模擬器</button>
+                  <button id="btnApplyOcrToCheck" class="btn btn-primary" type="button">核對無誤，套入完整組合至模擬器</button>
                 </div>
               </div>
             </div>

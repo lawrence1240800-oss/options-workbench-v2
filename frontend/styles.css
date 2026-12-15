@@ -919,6 +919,14 @@ body.hide-teach .teach-hint {
   gap: 4px;
   overflow-wrap: anywhere;
 }
+.field-invalid {
+  border-color: var(--danger) !important;
+  box-shadow: 0 0 0 1.5px rgba(244, 63, 94, 0.45);
+}
+.btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
 
 @media (max-width: 520px) {
   .app-shell { padding: 0 10px calc(94px + var(--safe-bottom)); }

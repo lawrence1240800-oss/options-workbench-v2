@@ -776,11 +776,19 @@ def recognize_strategy(
     if len(settlements) > 1:
         warnings.append("各腿交割方式不一致，請核對合約規格。")
 
-    # P0 XSP / Cash-Settled Index vs Physical Stock Delivery Conflict Check
+    # P0 XSP / Cash-Settled Index vs Physical Stock Delivery & Settlement Session Conflict Check
     is_cash_index = settlement_style == "CASH_EUROPEAN"
     physical_delivery_conflict = is_cash_index and (
         len(stk_legs) > 0 or (intended_strategy in PHYSICAL_DELIVERY_STRATEGIES)
     )
+    settlement_session_conflict = (
+        primary_symbol == "XSP"
+        and (settlement_session or "").upper().strip() == "AM"
+    )
+    if settlement_session_conflict:
+        warnings.append(
+            "標準 XSP（Cboe Mini-SPX）固定採用 PM 收市現金結算，不設 AM 開市結算或實物交股；請改回 PM 結算（系統不會靜默更改）。"
+        )
 
     if is_cash_index:
         sess_note = "AM 開市結算（通常於前一日收市停交易）" if sess == "AM" else ("PM 收市結算（留意 16:00/16:15 ET 截單差異）" if sess == "PM" else "結算時段未確認，請人工核對券商規格")
@@ -824,29 +832,33 @@ def recognize_strategy(
         # For unknown symbol equity estimation, use quote multiplier as conservative share risk estimate while flagging unverified
         return d(leg.get("multiplier", 100), Decimal("100"))
 
-    short_call_contracts = sum(
-        (d(l.get("ratio", 1), ZERO) * sets)
-        for l in opt_legs
-        if l.get("right") == "CALL" and l.get("side") == "SELL"
-    )
-    protective_long_call_contracts = sum(
-        (d(l.get("ratio", 1), ZERO) * sets)
-        for l in opt_legs
-        if l.get("right") == "CALL" and l.get("side") == "BUY"
-    )
+    short_call_legs = [l for l in opt_legs if l.get("right") == "CALL" and l.get("side") == "SELL"]
+    long_call_legs = [l for l in opt_legs if l.get("right") == "CALL" and l.get("side") == "BUY"]
+    short_call_contracts = sum((d(l.get("ratio", 1), ZERO) * sets) for l in short_call_legs)
+    short_call_shares_needed = sum((d(l.get("ratio", 1), ZERO) * _deliv_per_ct(l) * sets) for l in short_call_legs)
+
+    # Issue 07: A protective Long Call ONLY covers a Short Call if long_call.expiry >= short_call.expiry!
+    max_short_call_exp = max((str(l.get("expiry") or "") for l in short_call_legs), default="")
+    valid_protective_long_calls = []
+    expired_early_long_calls = []
+    for lc in long_call_legs:
+        lc_exp = str(lc.get("expiry") or "")
+        if short_call_legs and lc_exp and max_short_call_exp and lc_exp < max_short_call_exp:
+            expired_early_long_calls.append(lc)
+        else:
+            valid_protective_long_calls.append(lc)
+
+    protection_gap_warning = bool(short_call_legs and expired_early_long_calls)
+    protective_long_call_contracts = sum((d(l.get("ratio", 1), ZERO) * sets) for l in valid_protective_long_calls)
     uncovered_call_contracts_by_long_call = max(ZERO, short_call_contracts - protective_long_call_contracts)
 
-    short_call_shares_needed = sum(
-        (d(l.get("ratio", 1), ZERO) * _deliv_per_ct(l) * sets)
-        for l in opt_legs
-        if l.get("right") == "CALL" and l.get("side") == "SELL"
-    )
-    protective_long_call_shares = sum(
-        (d(l.get("ratio", 1), ZERO) * _deliv_per_ct(l) * sets)
-        for l in opt_legs
-        if l.get("right") == "CALL" and l.get("side") == "BUY"
-    )
+    protective_long_call_shares = sum((d(l.get("ratio", 1), ZERO) * _deliv_per_ct(l) * sets) for l in valid_protective_long_calls)
     short_call_uncovered_by_long_call = max(ZERO, short_call_shares_needed - protective_long_call_shares)
+    if protection_gap_warning:
+        near_p_exp = min(str(l.get("expiry") or "") for l in expired_early_long_calls)
+        warnings.append(
+            f"保護空窗警告：保護性 Long Call（{near_p_exp}）早於賣出 Short Call（{max_short_call_exp}）到期！保護腿到期後如仍持有未覆蓋 Short Call，上行風險理論上無上限，不可視為封頂價差。"
+        )
 
     # Independent comparison 1: Simulation combo stock leg vs Short Call needed
     sim_covered_call_shares = min(sim_combo_stock_shares, short_call_uncovered_by_long_call)
@@ -908,6 +920,7 @@ def recognize_strategy(
         "available_stock_shares": str(unpledged_verified_shares if unpledged_verified_shares is not None else sim_combo_stock_shares),
         "short_call_shares_needed": str(short_call_shares_needed),
         "protective_long_call_shares": str(protective_long_call_shares),
+        "protection_gap_warning": protection_gap_warning,
         "sim_covered_call_shares": str(sim_covered_call_shares),
         "sim_shortfall_shares": str(sim_shortfall_shares),
         "actual_covered_call_shares": str(actual_covered_call_shares) if actual_covered_call_shares is not None else None,
@@ -963,6 +976,8 @@ def recognize_strategy(
             "settlement_session": sess,
             "contract_spec": contract_spec,
             "physical_delivery_conflict": physical_delivery_conflict,
+            "settlement_session_conflict": settlement_session_conflict,
+            "protection_gap_warning": protection_gap_warning,
             "has_closing_legs": has_closing_legs,
             "mixed_open_close": mixed_open_close,
             "warnings": warnings,
@@ -1369,6 +1384,7 @@ def evaluate_pre_trade_safety(
     total_fees: Decimal = ZERO,
     spot_price: Optional[Decimal] = None,
     price_source: str = "MID",
+    take_profit: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Part 5 Pre-Trade Safety Check with 3-tier traffic-light system (GREEN / YELLOW / RED)."""
     red_items: List[str] = []
@@ -1397,6 +1413,20 @@ def evaluate_pre_trade_safety(
         msg = "禁止現金結算指數配搭實物交收策略：請改用股票／ETF 標的（系統不會靜默修改你的標的）。"
         if msg not in red_items:
             red_items.append(msg)
+    if recognized.get("settlement_session_conflict"):
+        msg = "標準 XSP 固定採用 PM 收市現金結算，禁止選用 AM 開市結算。"
+        if msg not in red_items:
+            red_items.append(msg)
+    if recognized.get("protection_gap_warning") or cov.get("protection_gap_warning"):
+        yellow_items.append("跨期保護空窗警告：保護腿到期日早於賣出 Short Call，保護到期後如仍持有未覆蓋 Short Call，上行風險理論上無上限！")
+    mc_bd = payoff.get("mc_breakdown") or {}
+    if mc_bd.get("actual_breaches_reserve_floor"):
+        yellow_items.append(
+            f"保留股數底線不足：按戶口已核實可交股數計，若 Short Call 被指派交股後僅剩 {mc_bd.get('actual_shares_if_call_assigned')} 股，低於保留底線 {mc_bd.get('reserve_shares_floor')} 股（欠 {mc_bd.get('actual_floor_shortfall')} 股）！"
+        )
+    tp_ls = (take_profit or {}).get("live_summary") or {}
+    if tp_ls.get("current_close_price_invalid"):
+        yellow_items.append(tp_ls.get("current_close_price_warning") or "目前平倉市價超出標準價差闊度，已暫停用作達標或浮盈依據。")
 
     spec = recognized.get("contract_spec") or {}
     if opt_legs and spec.get("spec_verified") is False:

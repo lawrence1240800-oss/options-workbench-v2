@@ -147,6 +147,27 @@ def _build_mc_breakdown(
 
     shares_after_call = max(ZERO, sim_shares - call_needed)
     shares_after_put_only = sim_shares + put_shares
+
+    # Issue 02: Actual verified deliverable remaining shares & reserve floor check (STRICTLY separated from sim 200!)
+    unpledged_raw = cov.get("unpledged_verified_shares")
+    if unpledged_raw is not None:
+        unpledged_d = d(unpledged_raw, ZERO)
+        actual_after_call_d = max(ZERO, unpledged_d - call_needed)
+        actual_shares_if_call_assigned: Optional[str] = str(int(actual_after_call_d)) if actual_after_call_d == actual_after_call_d.to_integral_value() else str(actual_after_call_d)
+        if reserve_shares_floor is not None:
+            shortfall_d = max(ZERO, reserve_shares_floor - actual_after_call_d)
+            actual_floor_shortfall: Optional[str] = str(int(shortfall_d)) if shortfall_d == shortfall_d.to_integral_value() else str(shortfall_d)
+            actual_breaches_reserve_floor = actual_after_call_d < reserve_shares_floor
+        else:
+            actual_floor_shortfall = "0"
+            actual_breaches_reserve_floor = False
+        actual_deliverable_str: Optional[str] = str(int(unpledged_d)) if unpledged_d == unpledged_d.to_integral_value() else str(unpledged_d)
+    else:
+        actual_deliverable_str = None
+        actual_shares_if_call_assigned = None
+        actual_floor_shortfall = None
+        actual_breaches_reserve_floor = False
+
     if put_cash == ZERO:
         cash_shortfall = ZERO
         cash_sufficient = True
@@ -165,8 +186,12 @@ def _build_mc_breakdown(
         "call_covered_shares": str(min(sim_shares, call_needed)),
         "free_stock_shares": str(shares_after_call),
         "shares_if_call_assigned": str(shares_after_call),
-        "reserve_shares_floor": str(reserve_shares_floor) if reserve_shares_floor is not None else None,
-        "breaches_reserve_floor": bool(reserve_shares_floor is not None and shares_after_call < reserve_shares_floor),
+        "actual_deliverable_shares": actual_deliverable_str,
+        "actual_shares_if_call_assigned": actual_shares_if_call_assigned,
+        "actual_floor_shortfall": actual_floor_shortfall,
+        "actual_breaches_reserve_floor": actual_breaches_reserve_floor,
+        "reserve_shares_floor": str(int(reserve_shares_floor)) if (reserve_shares_floor is not None and reserve_shares_floor == reserve_shares_floor.to_integral_value()) else (str(reserve_shares_floor) if reserve_shares_floor is not None else None),
+        "breaches_reserve_floor": bool((reserve_shares_floor is not None and shares_after_call < reserve_shares_floor) or actual_breaches_reserve_floor),
         "short_put_contracts": str(short_put_cts),
         "short_put_shares_if_assigned": str(put_shares),
         "short_put_assignment_cash": str(q2(put_cash)),
@@ -176,7 +201,7 @@ def _build_mc_breakdown(
         "shares_if_put_assigned_only": str(shares_after_put_only),
         "option_premium_total": str(q2(abs(price_d) * opt_mult * sets_d)),
         "textbook_reference_note": "教材參考（非強制條件）：賣 Call 可參考成本加 $3–5、約 10–25 日、不主動 Roll；仍須獨立留意提前指派風險，且不可用未來可能接到的 Put 股份覆蓋今日 Short Call。",
-        "pnl_separation_note": "期權權利金不等於整體組合利潤；期權金、正股持股損益與整體組合損益已分開列示。",
+        "pnl_separation_note": "期權權利金不等於整體組合利潤；已核實可交股數僅用於核對交股與保留底線，不可用來推斷總持股或正股成本。",
     }
 
 
@@ -227,6 +252,13 @@ def compute_payoff(
             recognized,
             f"禁止實物交收流程：{sym} 屬歐式現金結算指數期權（無實體股票、無提前指派、不會接收或交付 100 股），不可配搭 Covered Call、正股腿、接股型 Wheel 或麥記全餐。請改用股票／ETF 標的（例如 NVDA），系統不會靜默修改標的。",
             physical_delivery_conflict=True,
+        )
+
+    # 0b. Issue 06: Standard XSP is strictly PM cash-settled -> block AM settlement!
+    if recognized.get("settlement_session_conflict"):
+        return _blocked_payoff_response(
+            recognized,
+            "已阻止計算：標準 XSP（Cboe Mini-SPX）固定採用 PM 收市現金結算，不設 AM 開市結算或實物交股。請切換為 PM 結算（系統不會靜默更改）。",
         )
 
     # 1. Basic numeric sanity guards (sets, multiplier, strikes, ratios, fees, negative price)
@@ -349,7 +381,7 @@ def compute_payoff(
                 expiry_alerts=expiry_alerts,
             )
 
-    # 7. Check multi-expiry (Calendar / Diagonal / Multi-expiry McMeal) -> do NOT apply same-expiry formula!
+    # 7. Check multi-expiry (Calendar / Diagonal / Protection Gap / Multi-expiry McMeal) -> do NOT apply same-expiry formula!
     mc_breakdown = _build_mc_breakdown(stk_legs, opt_legs, recognized, price_d, sets_d, verified_cash, reserve_shares_floor)
     expiries = {l.get("expiry") for l in opt_legs if l.get("expiry")}
     if len(expiries) > 1 or recognized.get("is_multi_expiry"):
@@ -358,6 +390,35 @@ def compute_payoff(
         assumption = far_leg_assumption or {}
         far_est_val = d_opt(assumption.get("far_leg_residual_value"))
         near_assumptions_ready = far_est_val is not None and bool(assumption.get("iv")) and bool(assumption.get("near_expiry"))
+        cov = recognized.get("coverage") or {}
+        prot_gap = bool(recognized.get("protection_gap_warning") or cov.get("protection_gap_warning"))
+        unbounded_after_gap = bool(prot_gap or recognized.get("has_unbounded_risk"))
+
+        # Build chronological per-expiry timeline
+        timeline = []
+        for exp_date in sorted(expiries):
+            exp_legs = [l for l in opt_legs if l.get("expiry") == exp_date]
+            leg_descs = [
+                f"{'賣出' if l.get('side') == 'SELL' else '買入'} {l.get('strike')}{str(l.get('right', ''))[:1]} × {int(d(l.get('ratio', 1)) * sets_d)} 張"
+                for l in exp_legs
+            ]
+            remaining_after = [l for l in opt_legs if (l.get("expiry") or "") > exp_date]
+            rem_short_calls = [l for l in remaining_after if l.get("right") == "CALL" and l.get("side") == "SELL"]
+            rem_long_calls = [l for l in remaining_after if l.get("right") == "CALL" and l.get("side") == "BUY"]
+            gap_note = None
+            if rem_short_calls and not rem_long_calls:
+                gap_note = "⚠️ 此到期日後仍留有未受保護 Short Call，若無足額可交正股覆蓋，上行風險理論上無上限！"
+            elif remaining_after:
+                gap_note = "此到期日後尚有遠月合約未到期，實際盈虧取決於遠月剩餘時間值與 IV 變化，不可套用同到期公式。"
+            else:
+                gap_note = "所有期權腿至此日全部到期結算。"
+            timeline.append({
+                "expiry": exp_date,
+                "legs": leg_descs,
+                "remaining_leg_count": len(remaining_after),
+                "note": gap_note,
+            })
+
         return {
             "recognized": recognized,
             "is_multi_expiry": True,
@@ -369,9 +430,33 @@ def compute_payoff(
             "stock_cost_missing_no_guess": False,
             "is_0dte": is_0dte,
             "expiry_alerts": expiry_alerts,
-            "block_reason": "不同到期日組合（跨期 Calendar / Diagonal 或 Call 與 Put 不同到期）不可硬套單一到期損益圖，請分腿檢視。",
+            "block_reason": (
+                "跨期保護空窗：保護性買入腿早於賣出腿到期，保護到期後如仍持有未覆蓋 Short Call，上行風險理論上無上限；已停用同到期公式、固定上限及百分比止賺表。"
+                if prot_gap
+                else "不同到期日組合（跨期 Calendar / Diagonal 或 Call 與 Put 不同到期）受剩餘時間值與 IV 影響，已停用同到期固定盈虧上限、損益圖及百分比止賺表。"
+            ),
             "initial_net_cashflow": str(q2(net_cf)),
             "total_fees": str(q2(fees_d)),
+            "multi_expiry_timeline": timeline,
+            "protection_gap_warning": prot_gap,
+            "has_unbounded_profit": False,
+            "has_unbounded_loss": unbounded_after_gap,
+            "has_actual_unbounded_loss": unbounded_after_gap,
+            "actual_risk_summary": {
+                "has_actual_shortfall": prot_gap,
+                "verification_status": cov.get("actual_coverage_status", "UNVERIFIED"),
+                "shortfall_shares": cov.get("net_naked_call_shares") if prot_gap else None,
+                "verified_shares": cov.get("unpledged_verified_shares"),
+                "actual_upside_unbounded": unbounded_after_gap,
+                "headline": (
+                    "保護腿早於 Short Call 到期：保護空窗後如仍有無覆蓋 Short Call，上行虧損理論上無上限！"
+                    if prot_gap
+                    else "跨到期日組合無單一到期固定上限，請按下方分到期日情境與剩餘時間值核對。"
+                ),
+                "actual_max_loss_label": "理論上無上限（保護空窗後未覆蓋 Short Call）" if prot_gap else None,
+                "no_actual_cost_note": "跨到期日組合不可套用同到期公式或固定百分比止賺限價。",
+            },
+            "simulated_full_stock_assumption": None,
             "far_leg_assumption": {
                 "far_leg_residual_value": str(q2(far_est_val)) if far_est_val is not None else None,
                 "iv": assumption.get("iv"),
@@ -760,13 +845,20 @@ def compute_take_profit(
     debit_mode: str = "MAX_PROFIT_PCT",
     current_close_price: Optional[Decimal] = None,
     max_potential_loss: Optional[Decimal] = None,
+    is_multi_expiry: bool = False,
+    collar_close_mode: str = "CLOSE_ALL_OPTIONS",
+    verified_stock_shares: Optional[Decimal] = None,
 ) -> Dict[str, Any]:
-    """Unified Take-Profit Calculator (V2.1).
+    """Unified Take-Profit Calculator (V2.3).
     - Credit: Target Close Debit = C * (1 - p) [- F/N if include_fees], floored to tick_size.
     - Debit Mode A (COST_ROI): Target Close Credit = D * (1 + p) [+ F/N], ceiled to tick_size.
     - Debit Mode B (MAX_PROFIT_PCT): Target Close Credit = D + (W - D) * p [+ F/N], ceiled to tick_size.
-    - If target exceeds theoretical max expiry profit (raw_limit > W), marks unreachable with explicit warning.
-    - Supports live current close cost / current P&L / remaining max profit summary.
+    - Issue 07: Multi-expiry disables fixed same-expiry limits while keeping per-leg closing instructions.
+    - Issue 08: Collar (S13) supports explicit BUY_BACK_CALL_ONLY vs CLOSE_ALL_OPTIONS with protection warning.
+    - Issue 09: Custom net profit target recomputes est_net_pnl_at_limit strictly from tick-rounded limit.
+    - Issue 10: Separates Gross % vs Net % and explicitly states denominator.
+    - Issue 11: Custom net target works for Long Call in Mode B; Long Put uses finite W = K ($9,800 -> $51).
+    - Issue 05: Out-of-width / negative current_close_price pauses live P&L and flags warning.
     """
     N = d(multiplier) * d(sets)
     if N <= ZERO:
@@ -779,12 +871,28 @@ def compute_take_profit(
 
     targets = target_pcts if target_pcts is not None else [Decimal("0.50"), Decimal("0.60"), Decimal("0.70")]
 
-    # Derive width from legs if not explicitly supplied
     opt_legs = [l for l in legs if l.get("asset_class", "OPTION") == "OPTION"]
     stk_legs = [l for l in legs if l.get("asset_class") == "STOCK" or l.get("right") == "STOCK"]
 
-    # Explicit target scope label so option premium is NEVER confused with total stock+option profit!
-    if stk_legs:
+    # Detect S13 Collar (Stock + Long Put + Short Call)
+    long_puts = [l for l in opt_legs if l.get("right") == "PUT" and l.get("side") == "BUY"]
+    short_calls = [l for l in opt_legs if l.get("right") == "CALL" and l.get("side") == "SELL"]
+    is_collar = (len(stk_legs) == 1 and len(opt_legs) == 2 and len(long_puts) == 1 and len(short_calls) == 1)
+    cm = (collar_close_mode or "CLOSE_ALL_OPTIONS").upper()
+    if cm not in ("CLOSE_ALL_OPTIONS", "BUY_BACK_CALL_ONLY"):
+        cm = "CLOSE_ALL_OPTIONS"
+
+    legs_to_close = opt_legs
+    collar_protection_warning: Optional[str] = None
+    if is_collar:
+        if cm == "BUY_BACK_CALL_ONLY":
+            legs_to_close = short_calls
+            target_scope_label = "計算對象：只買回 Short Call（Buy to Close，保留現有正股及 Long Put 保護）"
+        else:
+            legs_to_close = opt_legs
+            target_scope_label = "計算對象：平全部期權腿（STC Long Put ＋ BTC Short Call，保留正股；⚠️ 賣出 Put 將失去下方保護）"
+            collar_protection_warning = "⚠️ 注意：平全部期權（賣出平倉 Long Put）後，保留的正股將失去下方保護！如想保留 Put 保護，請改選「只買回 Short Call」。"
+    elif stk_legs:
         short_c_cnt = sum(1 for l in opt_legs if l.get("right") == "CALL" and l.get("side") == "SELL")
         short_p_cnt = sum(1 for l in opt_legs if l.get("right") == "PUT" and l.get("side") == "SELL")
         if short_c_cnt > 0 and short_p_cnt == 0:
@@ -797,18 +905,27 @@ def compute_take_profit(
         target_scope_label = "計算對象：買回平倉全部期權腿（Buy to Close / Net Debit）"
     else:
         target_scope_label = "計算對象：賣出平倉全部期權腿（Sell to Close / Net Credit）"
-    if width is None and len(opt_legs) == 2 and opt_legs[0].get("right") == opt_legs[1].get("right") and opt_legs[0].get("side") != opt_legs[1].get("side"):
-        width = abs(d(opt_legs[0]["strike"]) - d(opt_legs[1]["strike"]))
-    elif width is None and len(opt_legs) == 4:
-        puts = sorted([d(l["strike"]) for l in opt_legs if l.get("right") == "PUT"])
-        calls = sorted([d(l["strike"]) for l in opt_legs if l.get("right") == "CALL"])
-        if len(puts) == 2 and len(calls) == 2:
-            width = max(puts[1] - puts[0], calls[1] - calls[0])
 
-    # P1 V2.2.1: Closing leg instructions with exact total contracts (ratio * sets ONCE), symbol, expiry & direction
+    expiries = {l.get("expiry") for l in opt_legs if l.get("expiry")}
+    multi_expiry_eff = bool(is_multi_expiry or len(expiries) > 1)
+
+    # Derive width ONLY for same-expiry structures (NEVER for multi-expiry!)
+    if not multi_expiry_eff and width is None:
+        if len(opt_legs) == 1 and len(stk_legs) == 0 and opt_legs[0].get("right") == "PUT" and opt_legs[0].get("side") == "BUY":
+            # Issue 11: S06 Long Put has finite max expiry value K (at S = 0) -> max gross profit = (K - D) * N!
+            width = d(opt_legs[0]["strike"])
+        elif len(opt_legs) == 2 and opt_legs[0].get("right") == opt_legs[1].get("right") and opt_legs[0].get("side") != opt_legs[1].get("side"):
+            width = abs(d(opt_legs[0]["strike"]) - d(opt_legs[1]["strike"]))
+        elif len(opt_legs) == 4:
+            puts = sorted([d(l["strike"]) for l in opt_legs if l.get("right") == "PUT"])
+            calls = sorted([d(l["strike"]) for l in opt_legs if l.get("right") == "CALL"])
+            if len(puts) == 2 and len(calls) == 2:
+                width = max(puts[1] - puts[0], calls[1] - calls[0])
+
+    # P1: Closing leg instructions with exact total contracts (ratio * sets ONCE), symbol, expiry & direction
     sets_d = d(sets)
     closing_legs = []
-    for leg in opt_legs:
+    for leg in legs_to_close:
         orig_side = leg.get("side")
         close_action = "BTC" if orig_side == "SELL" else "STC"
         close_action_zh = "買回平倉" if close_action == "BTC" else "賣出平倉"
@@ -844,12 +961,26 @@ def compute_take_profit(
             if l.get("side") == "BUY"
         )
     )
+    # Issue 02 & Issue 08: Never falsely claim "保留現有 200 股" when verified shares are lower or blank!
+    if retained_stock_shares > 0:
+        if is_collar and cm == "BUY_BACK_CALL_ONLY":
+            retained_stock_note: Optional[str] = "只買回 Short Call，保留正股及 Long Put 保護，不交股、不產生賣 Put 或賣股指示"
+        elif verified_stock_shares is None:
+            retained_stock_note = "只平期權腿，不交股、不產生賣股指示（戶口已核實可交股數未填／未知，不可假設實際持股等於模擬股數）"
+        elif verified_stock_shares < Decimal(retained_stock_shares):
+            v_int = int(verified_stock_shares) if verified_stock_shares == verified_stock_shares.to_integral_value() else float(verified_stock_shares)
+            retained_stock_note = f"只平期權腿，不交股、不產生賣股指示（已核實可交股數為 {v_int} 股，與模擬正股分開計算）"
+        else:
+            retained_stock_note = f"只平期權腿，保留現有 {retained_stock_shares} 股正股，不產生賣股指示"
+    else:
+        retained_stock_note = None
+
     entry_d = abs(d(entry_price))
     combo_close_summary = {
-        "is_single_combo_order": len(opt_legs) > 1,
+        "is_single_combo_order": len(legs_to_close) > 1,
         "combo_order_note": (
             "同一張組合平倉單（Combo Order），毋須拆腿分別落單成交"
-            if len(opt_legs) > 1
+            if len(legs_to_close) > 1
             else "單腿期權平倉單（直接平現有倉位）"
         ),
         "close_cashflow_direction": "淨付平倉（Net Debit）" if nt == "CREDIT" else "淨收平倉（Net Credit）",
@@ -858,12 +989,31 @@ def compute_take_profit(
         "entry_per_set_amount": str(q2(entry_d * d(multiplier))),
         "entry_full_order_amount": str(q2(entry_d * N)),
         "retained_stock_shares": retained_stock_shares,
-        "retained_stock_note": (
-            f"只平期權腿，保留現有 {retained_stock_shares} 股正股，不產生賣股指示"
-            if retained_stock_shares > 0
-            else None
-        ),
+        "retained_stock_note": retained_stock_note,
+        "is_collar": is_collar,
+        "collar_close_mode": cm if is_collar else None,
+        "collar_protection_warning": collar_protection_warning,
     }
+
+    # Issue 07: Multi-expiry disables fixed same-expiry max-profit & percentage limit table, while keeping closing_legs!
+    if multi_expiry_eff:
+        return {
+            "blocked": True,
+            "is_multi_expiry": True,
+            "reason": "跨到期日組合（Calendar / Diagonal / 錯期價差）受遠近月剩餘時間值與 IV 影響，已停用同到期固定盈虧上限及百分比止賺限價表；請改以分到期日情境與下方逐腿平倉方向操作。",
+            "net_type": nt,
+            "debit_mode": None,
+            "target_scope_label": target_scope_label,
+            "closing_action": "買返平倉（Buy to Close / Net Debit）" if nt == "CREDIT" else "賣出平倉（Sell to Close / Net Credit）",
+            "closing_legs": closing_legs,
+            "combo_close_summary": combo_close_summary,
+            "tick_size": str(tick_size) if tick_size else None,
+            "unbounded_or_no_width": True,
+            "targets": [],
+            "custom_net_profit_target": None,
+            "live_summary": None,
+            "disclaimer": "跨期組合不可套用同到期公式或固定百分比止賺價。",
+        }
 
     tick_missing = tick_size is None or tick_size <= ZERO
     cur_d = d_opt(current_close_price)
@@ -876,21 +1026,48 @@ def compute_take_profit(
         elif pot_loss is None and nt == "DEBIT":
             pot_loss = entry_d * N
 
-        # P0 V2.2.1 Req #3: For stock+option combos ("只平期權"), separate whole-combo simulated max loss from option-only risk!
         option_only_scope = len(stk_legs) > 0
         opt_max_pot_loss = None if option_only_scope else (str(q2(pot_loss)) if pot_loss is not None else None)
         stock_combo_sim_loss = str(q2(pot_loss)) if (option_only_scope and pot_loss is not None) else None
 
-        if cur_d is None:
+        # Denominator definition (Issue 10)
+        if nt == "CREDIT":
+            denom = entry_d * N
+            denom_label = f"以開倉毛收入 ${q2(denom)} 為分母"
+        elif dm == "MAX_PROFIT_PCT" and max_gross_opt is not None and max_gross_opt > ZERO:
+            denom = max_gross_opt
+            denom_label = f"以到期最大毛利 ${q2(denom)} 為分母"
+        else:
+            denom = entry_d * N
+            denom_label = f"以開倉權利金成本 ${q2(denom)} 為分母"
+
+        # Issue 05: Validate current_close_price against negative or > standard spread width
+        close_price_invalid = False
+        close_price_warning: Optional[str] = None
+        if cur_d is not None:
+            if cur_d < ZERO:
+                close_price_invalid = True
+                close_price_warning = f"目前平倉市價（${q2(cur_d)}）不可為負數，已暫停用作達標／浮盈依據。"
+            elif width is not None and width > ZERO and cur_d > width:
+                close_price_invalid = True
+                close_price_warning = f"目前平倉市價（${q2(cur_d)}）超出標準價差／合約上限闊度（${q2(width)}），已暫停用作達標／浮盈判斷依據，請核對是否殘留舊報價或填錯單位！"
+
+        if cur_d is None or close_price_invalid:
             return {
                 "option_only_scope": option_only_scope,
                 "entry_total_cashflow": str(q2(entry_cf)),
                 "entry_direction": "開倉實收期權金（Net Credit）" if nt == "CREDIT" else "開倉實付期權金（Net Debit）",
-                "current_close_price": None,
+                "current_close_price": str(q2(cur_d)) if cur_d is not None else None,
+                "current_close_price_invalid": close_price_invalid,
+                "current_close_price_warning": close_price_warning,
                 "current_close_cost": None,
                 "current_gross_pnl": None,
                 "current_net_pnl": None,
                 "current_profit_pct": None,
+                "current_gross_profit_pct": None,
+                "current_net_profit_pct": None,
+                "profit_pct_denominator": str(q2(denom)) if denom is not None else None,
+                "profit_pct_denominator_label": denom_label,
                 "remaining_max_gross_profit": str(q2(max_gross_opt)) if max_gross_opt is not None else None,
                 "max_potential_loss": opt_max_pot_loss,
                 "stock_combo_simulated_max_loss": stock_combo_sim_loss,
@@ -909,18 +1086,24 @@ def compute_take_profit(
             cur_gross = (cur_d - entry_d) * N
             cur_net = cur_gross - F
 
-        denom = max_gross_opt if (nt == "CREDIT" or dm == "MAX_PROFIT_PCT") else (entry_d * N)
-        cur_pct = q2((cur_gross / denom) * Decimal("100")) if (denom is not None and denom > ZERO) else None
+        cur_gross_pct = q2((cur_gross / denom) * Decimal("100")) if (denom is not None and denom > ZERO) else None
+        cur_net_pct = q2((cur_net / denom) * Decimal("100")) if (denom is not None and denom > ZERO) else None
         rem_max = max(ZERO, max_gross_opt - cur_gross) if max_gross_opt is not None else None
         return {
             "option_only_scope": option_only_scope,
             "entry_total_cashflow": str(q2(entry_cf)),
             "entry_direction": "開倉實收期權金（Net Credit）" if nt == "CREDIT" else "開倉實付期權金（Net Debit）",
             "current_close_price": str(q2(cur_d)),
+            "current_close_price_invalid": False,
+            "current_close_price_warning": None,
             "current_close_cost": str(q2(close_cost)),
             "current_gross_pnl": str(q2(cur_gross)),
             "current_net_pnl": str(q2(cur_net)),
-            "current_profit_pct": str(cur_pct) if cur_pct is not None else None,
+            "current_profit_pct": str(cur_gross_pct) if cur_gross_pct is not None else None,
+            "current_gross_profit_pct": str(cur_gross_pct) if cur_gross_pct is not None else None,
+            "current_net_profit_pct": str(cur_net_pct) if cur_net_pct is not None else None,
+            "profit_pct_denominator": str(q2(denom)) if denom is not None else None,
+            "profit_pct_denominator_label": denom_label,
             "remaining_max_gross_profit": str(q2(rem_max)) if rem_max is not None else None,
             "max_potential_loss": opt_max_pot_loss,
             "stock_combo_simulated_max_loss": stock_combo_sim_loss,
@@ -970,13 +1153,15 @@ def compute_take_profit(
             raw_lim = C - (d(target_net_profit_dollars) + F) / N
             reachable = raw_lim >= ZERO
             lim = round_to_tick(raw_lim, tick_size, "FLOOR") if (reachable and not tick_missing) else None
+            est_net_at_lim = ((C - lim) * N - F) if lim is not None else None
             custom_dollar_row = {
                 "target_net_profit": str(q2(target_net_profit_dollars)),
                 "raw_limit_per_share": str(q4(raw_lim)),
                 "limit_price_per_share": str(lim) if lim is not None else None,
                 "total_close_cashflow": str(q2(-(lim * N))) if lim is not None else None,
+                "est_net_pnl_at_limit": str(q2(est_net_at_lim)) if est_net_at_lim is not None else None,
                 "reachable": reachable,
-                "note": "含開平費用扣減後" if reachable else "此目標無法在標準到期收益範圍內達成",
+                "note": (f"按價位 {tick_size} 向下取整後反算淨賺" if (reachable and not tick_missing) else ("缺少核實價位單位，僅列未取整參考值" if reachable else "此目標無法在標準到期收益範圍內達成")),
             }
         return {
             "blocked": False,
@@ -994,11 +1179,34 @@ def compute_take_profit(
             "disclaimer": "限價單不保證成交；平倉先對現有倉位，不會新開反方向倉。",
         }
 
-    # DEBIT branch (supports Mode A COST_ROI & Mode B MAX_PROFIT_PCT!)
+    # DEBIT branch (supports Mode A COST_ROI & Mode B MAX_PROFIT_PCT, plus independent custom net dollar target!)
     D = entry_d
     has_width = width is not None and width > ZERO
+    W = d(width) if has_width else None
+
+    # Issue 09 & 11: Compute custom net dollar target INDEPENDENTLY of Mode A/B and recompute est_net from rounded limit!
+    custom_dollar_row = None
+    if target_net_profit_dollars is not None:
+        raw_lim = D + (d(target_net_profit_dollars) + F) / N
+        reachable = (W is None) or (raw_lim <= W)
+        lim = round_to_tick(raw_lim, tick_size, "CEIL") if (reachable and not tick_missing) else None
+        if lim is not None and W is not None and lim > W:
+            reachable = False
+            lim = None
+        est_net_at_lim = ((lim - D) * N - F) if lim is not None else None
+        custom_dollar_row = {
+            "target_net_profit": str(q2(target_net_profit_dollars)),
+            "raw_limit_per_share": str(q4(raw_lim)),
+            "limit_price_per_share": str(lim) if lim is not None else None,
+            "total_close_cashflow": str(q2(lim * N)) if lim is not None else None,
+            "est_net_pnl_at_limit": str(q2(est_net_at_lim)) if est_net_at_lim is not None else None,
+            "reachable": reachable,
+            "note": (f"按價位 {tick_size} 向上取整後反算淨賺" if (reachable and not tick_missing) else ("缺少核實價位單位，僅列未取整參考值" if reachable else "此目標無法在標準到期收益範圍內達成")),
+        }
+
     if not has_width and dm == "MAX_PROFIT_PCT":
-        # No fixed width (e.g., Long Call) -> cannot compute % of max expiry profit, but COST_ROI is still computable!
+        # No fixed width (e.g., Long Call) -> cannot compute % of max expiry profit,
+        # BUT custom_net_profit_target & COST_ROI still work cleanly!
         roi_rows = _compute_debit_rows(D, None, N, F, targets, include_fees_in_target, tick_size, "COST_ROI")
         return {
             "blocked": False,
@@ -1010,39 +1218,23 @@ def compute_take_profit(
             "combo_close_summary": combo_close_summary,
             "tick_size": str(tick_size) if tick_size else None,
             "unbounded_or_no_width": True,
-            "message": "此結構沒有固定最大毛利（或未提供價差闊度），無法以「到期最大盈利比例」推算止盈價；可切換至「模式 A：按開倉成本回報率」或輸入自訂目標金額。",
+            "message": "此結構上行沒有固定最大毛利，無法以「到期最大盈利比例」推算百分比止盈價；可直接於上方「自訂目標淨賺 ($)」輸入金額（獨立於 A/B 模式）或切換至「模式 A：按開倉成本回報率」。",
             "targets": [],
+            "custom_net_profit_target": custom_dollar_row,
             "debit_modes_comparison": {"COST_ROI": roi_rows, "MAX_PROFIT_PCT": []},
             "mode_explanation": {
                 "COST_ROI": "模式 A（按開倉成本回報率）：Target = D × (1 + 目標%)，以投入權利金 D 為分母。",
-                "MAX_PROFIT_PCT": "模式 B（按到期最大盈利比例）：Target = D + (W − D) × 目標%，需有固定價差闊度 W。",
+                "MAX_PROFIT_PCT": "模式 B（按到期最大盈利比例）：Target = D + (W − D) × 目標%，需有固定到期上限 W（如垂直價差或 Long Put 之行使價 K）。",
             },
             "live_summary": _build_live_summary(None),
             "disclaimer": "限價單不保證成交。",
         }
 
-    W = d(width) if has_width else None
     max_gross = ((W - D) * N) if W is not None else None
     rows_max_profit = _compute_debit_rows(D, W, N, F, targets, include_fees_in_target, tick_size, "MAX_PROFIT_PCT") if has_width else []
     rows_cost_roi = _compute_debit_rows(D, W, N, F, targets, include_fees_in_target, tick_size, "COST_ROI")
     active_rows = rows_cost_roi if dm == "COST_ROI" else rows_max_profit
 
-    custom_dollar_row = None
-    if target_net_profit_dollars is not None:
-        raw_lim = D + (d(target_net_profit_dollars) + F) / N
-        reachable = (W is None) or (raw_lim <= W)
-        lim = round_to_tick(raw_lim, tick_size, "CEIL") if (reachable and not tick_missing) else None
-        if lim is not None and W is not None and lim > W:
-            reachable = False
-            lim = None
-        custom_dollar_row = {
-            "target_net_profit": str(q2(target_net_profit_dollars)),
-            "raw_limit_per_share": str(q4(raw_lim)),
-            "limit_price_per_share": str(lim) if lim is not None else None,
-            "total_close_cashflow": str(q2(lim * N)) if lim is not None else None,
-            "reachable": reachable,
-            "note": "含開平費用扣減後" if reachable else "此目標無法在標準到期收益範圍內達成",
-        }
     return {
         "blocked": False,
         "net_type": "DEBIT",
@@ -1050,6 +1242,7 @@ def compute_take_profit(
         "target_scope_label": target_scope_label,
         "closing_action": "賣出平倉（Sell to Close / Net Credit）",
         "closing_legs": closing_legs,
+        "combo_close_summary": combo_close_summary,
         "tick_size": str(tick_size) if tick_size else None,
         "unbounded_or_no_width": False,
         "targets": active_rows,
@@ -1058,7 +1251,7 @@ def compute_take_profit(
             "MAX_PROFIT_PCT": rows_max_profit,
         },
         "mode_explanation": {
-            "COST_ROI": "模式 A（按開倉成本回報率）：Target = D × (1 + 目標%)，即收回成本再賺成本的指定百分比；若超過價差闊度 W 會標示無法達成。",
+            "COST_ROI": "模式 A（按開倉成本回報率）：Target = D × (1 + 目標%)，即收回成本再賺成本的指定百分比；若超過到期上限 W 會標示無法達成。",
             "MAX_PROFIT_PCT": "模式 B（按到期最大盈利比例）：Target = D + (W − D) × 目標%，即鎖定理論到期最大盈利的指定比例。",
         },
         "custom_net_profit_target": custom_dollar_row,
@@ -1147,4 +1340,184 @@ def compute_greeks(
         "theta_daily": round(sign * raw_theta, 4),
         "vega_1pct": round(sign * raw_vega, 4),
         "rho_1pct": round(sign * raw_rho, 4),
+    }
+
+
+def compute_portfolio_greeks(
+    legs: List[Dict[str, Any]],
+    sets: Decimal,
+    greeks_input: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Issue 12: Strictly distinguish Single-Leg Unit Model Value vs Full Multi-Leg Portfolio Delta.
+    - Single-leg input on a multi-leg combo ONLY reports single-leg per-unit model value (`SINGLE_LEG_UNIT_ONLY`),
+      NEVER pretends to be portfolio Delta, NEVER zeroes missing legs or copies leg 1.
+    - Full portfolio Delta is computed ONLY when ALL option legs have complete Spot, Strike, DTE, and IV,
+      summing side * unit_delta * ratio * multiplier * sets + stock shares.
+    """
+    opt_legs = [l for l in legs if l.get("asset_class", "OPTION") == "OPTION"]
+    stk_legs = [l for l in legs if l.get("asset_class") == "STOCK" or l.get("right") == "STOCK"]
+    sets_f = float(d(sets, Decimal("1")))
+
+    spot = float(greeks_input["spot"]) if greeks_input.get("spot") not in (None, "") else None
+    dte = float(greeks_input["dte"]) if greeks_input.get("dte") not in (None, "") else None
+    rate = float(greeks_input["rate"]) if greeks_input.get("rate") not in (None, "") else 0.045
+    leg_ivs = greeks_input.get("leg_ivs")
+    leg_dtes = greeks_input.get("leg_dtes")
+
+    # Path A: Explicit per-leg IVs supplied for full portfolio Delta calculation
+    if isinstance(leg_ivs, list) and len(opt_legs) > 0:
+        if len(leg_ivs) != len(opt_legs) or spot is None or spot <= 0:
+            return {
+                "available": False,
+                "scope": "INCOMPLETE_PORTFOLIO",
+                "portfolio_delta_available": False,
+                "portfolio_delta": None,
+                "reason": "組合逐腿 Greeks 輸入不完整（需齊備現價及每一條期權腿的 IV 與 DTE），系統不以 0 或第一腿代替組合 Delta。",
+                "delta": None,
+                "abs_delta": None,
+                "gamma": None,
+                "theta_daily": None,
+                "vega_1pct": None,
+                "rho_1pct": None,
+            }
+        breakdown = []
+        tot_delta = 0.0
+        tot_gamma = 0.0
+        tot_theta = 0.0
+        tot_vega = 0.0
+        tot_rho = 0.0
+        extreme_warn = None
+        for idx, leg in enumerate(opt_legs):
+            raw_iv = leg_ivs[idx]
+            raw_dte = leg_dtes[idx] if (isinstance(leg_dtes, list) and idx < len(leg_dtes) and leg_dtes[idx] not in (None, "")) else dte
+            if raw_iv in (None, "") or raw_dte in (None, ""):
+                return {
+                    "available": False,
+                    "scope": "INCOMPLETE_PORTFOLIO",
+                    "portfolio_delta_available": False,
+                    "portfolio_delta": None,
+                    "reason": f"第 {idx + 1} 條期權腿缺少 IV 或 DTE，系統不會當 0 或套用第一腿，暫不計算組合總 Delta。",
+                    "delta": None,
+                    "abs_delta": None,
+                    "gamma": None,
+                    "theta_daily": None,
+                    "vega_1pct": None,
+                    "rho_1pct": None,
+                }
+            g_leg = compute_greeks(
+                right=str(leg.get("right", "PUT")),
+                spot=spot,
+                strike=float(d(leg.get("strike", 0))),
+                dte=float(raw_dte),
+                iv=float(raw_iv),
+                rate=rate,
+                side=str(leg.get("side", "BUY")),
+            )
+            if not g_leg["available"]:
+                return {
+                    **g_leg,
+                    "scope": "INCOMPLETE_PORTFOLIO",
+                    "portfolio_delta_available": False,
+                    "portfolio_delta": None,
+                }
+            if g_leg.get("extreme_iv_warning") and not extreme_warn:
+                extreme_warn = g_leg["extreme_iv_warning"]
+            ratio_f = float(d(leg.get("ratio", 1)))
+            mult_f = float(d(leg.get("multiplier", 100)))
+            scale = ratio_f * mult_f * sets_f
+            leg_pos_delta = round(g_leg["delta"] * scale, 2)
+            tot_delta += g_leg["delta"] * scale
+            tot_gamma += g_leg["gamma"] * scale
+            tot_theta += g_leg["theta_daily"] * scale
+            tot_vega += g_leg["vega_1pct"] * scale
+            tot_rho += g_leg["rho_1pct"] * scale
+            breakdown.append({
+                "label": f"{'買入' if leg.get('side') == 'BUY' else '賣出'} {leg.get('strike')}{str(leg.get('right', ''))[:1]} × {int(ratio_f * sets_f)} 張",
+                "unit_delta": g_leg["delta"],
+                "position_delta": leg_pos_delta,
+                "iv": float(raw_iv),
+                "dte": float(raw_dte),
+            })
+
+        for stk in stk_legs:
+            s_sign = 1.0 if stk.get("side", "BUY") == "BUY" else -1.0
+            s_qty = float(d(stk.get("ratio", 100)) * d(stk.get("multiplier", 1))) * sets_f
+            stk_delta = round(s_sign * s_qty, 2)
+            tot_delta += s_sign * s_qty
+            breakdown.append({
+                "label": f"{'正股持有' if s_sign > 0 else '賣空正股'} {int(s_qty)} 股",
+                "unit_delta": 1.0 if s_sign > 0 else -1.0,
+                "position_delta": stk_delta,
+                "iv": None,
+                "dte": None,
+            })
+
+        return {
+            "available": True,
+            "scope": "FULL_PORTFOLIO",
+            "scope_label": f"完整組合總 Greeks（已按全部 {len(legs)} 條腿方向、乘數、{int(sets_f) if sets_f == int(sets_f) else sets_f} 組及正股合計）",
+            "portfolio_delta_available": True,
+            "portfolio_delta": round(tot_delta, 2),
+            "portfolio_gamma": round(tot_gamma, 4),
+            "portfolio_theta_daily": round(tot_theta, 2),
+            "portfolio_vega_1pct": round(tot_vega, 2),
+            "portfolio_rho_1pct": round(tot_rho, 2),
+            "leg_breakdown": breakdown,
+            "extreme_iv_warning": extreme_warn,
+            "delta": breakdown[0]["unit_delta"] if breakdown else None,
+            "abs_delta": round(abs(breakdown[0]["unit_delta"]), 4) if breakdown else None,
+            "gamma": round(tot_gamma, 4),
+            "theta_daily": round(tot_theta, 2),
+            "vega_1pct": round(tot_vega, 2),
+            "rho_1pct": round(tot_rho, 2),
+            "note": "組合總 Delta 以全倉股數當量計（已乘組數、比例及合約乘數，並計入正股）；屬 Black-Scholes 理論估算，不可當作保證勝率。",
+        }
+
+    # Path B: Single-leg reference inputs (`spot`, `strike`, `dte`, `iv`)
+    strike = float(greeks_input["strike"]) if greeks_input.get("strike") not in (None, "") else None
+    iv = float(greeks_input["iv"]) if greeks_input.get("iv") not in (None, "") else None
+    base = compute_greeks(
+        right=greeks_input.get("right", opt_legs[0].get("right", "PUT") if opt_legs else "PUT"),
+        spot=spot,
+        strike=strike,
+        dte=dte,
+        iv=iv,
+        rate=rate,
+        side=greeks_input.get("side", opt_legs[0].get("side", "BUY") if opt_legs else "BUY"),
+    )
+    if not base["available"]:
+        return {
+            **base,
+            "scope": "UNAVAILABLE",
+            "portfolio_delta_available": False,
+            "portfolio_delta": None,
+        }
+
+    if len(legs) == 1 and len(opt_legs) == 1:
+        l0 = opt_legs[0]
+        scale = float(d(l0.get("ratio", 1)) * d(l0.get("multiplier", 100))) * sets_f
+        pos_delta = round(base["delta"] * scale, 2)
+        return {
+            **base,
+            "scope": "SINGLE_LEG_UNIT_AND_POSITION",
+            "scope_label": "單腿每單位模型值 ＋ 單腿總持倉 Delta（買賣正負號已由程式按方向處理）",
+            "portfolio_delta_available": True,
+            "portfolio_delta": pos_delta,
+            "leg_breakdown": [{
+                "label": f"{'買入' if l0.get('side') == 'BUY' else '賣出'} {l0.get('strike')}{str(l0.get('right', ''))[:1]} × {int(float(d(l0.get('ratio', 1))) * sets_f)} 張",
+                "unit_delta": base["delta"],
+                "position_delta": pos_delta,
+                "iv": iv,
+                "dte": dte,
+            }],
+        }
+
+    # Multi-leg strategy with ONLY single-leg input -> NEVER label as Portfolio Delta!
+    return {
+        **base,
+        "scope": "SINGLE_LEG_UNIT_ONLY",
+        "scope_label": f"僅單腿每單位模型值（非組合總 Delta；組合共 {len(legs)} 條腿，尚欠逐腿 IV 資料）",
+        "portfolio_delta_available": False,
+        "portfolio_delta": None,
+        "portfolio_unavailable_reason": "尚欠完整逐腿 IV 資料，以下數值僅代表單腿每單位模型值，絕不代表整個組合的持倉 Delta（系統不會把缺失腿當 0 或直接套用第一腿）。",
     }

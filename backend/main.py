@@ -65,7 +65,7 @@ from .money import (
     now_utc,
     q2,
 )
-from .payoff import compute_greeks, compute_payoff, compute_take_profit
+from .payoff import _blocked_payoff_response, compute_greeks, compute_payoff, compute_portfolio_greeks, compute_take_profit
 from .reconcile import run_daily_reconciliation
 from .review import get_calendar_and_statements, get_review_analytics
 from .seed import ensure_initial_accounts
@@ -79,12 +79,12 @@ from .strategies import (
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 FRONTEND_DIR = PROJECT_ROOT / "frontend"
-APP_VERSION = "2.2.1"
+APP_VERSION = "2.3.0"
 WORKSPACE_COOKIE = "wb_workspace_id"
 CURRENT_WORKSPACE_ID: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("CURRENT_WORKSPACE_ID", default=None)
 
 app = FastAPI(
-    title="Lawrence 期權策略工作台 V2.2.1",
+    title="Lawrence 期權策略工作台 V2.3.0",
     version=APP_VERSION,
 )
 
@@ -278,17 +278,19 @@ class SettleTradeReq(BaseModel):
 class OrderCheckReq(BaseModel):
     account_id: Optional[str] = None
     intended_strategy: Optional[str] = None
+    symbol: Optional[str] = None
     legs: List[Dict[str, Any]]
     net_type: str = "CREDIT"
-    price: str = "1.00"
-    sets: str = "1"
-    multiplier: str = "100"
-    total_fees: str = "0"
+    price: Optional[str] = "1.00"
+    sets: Optional[str] = "1"
+    multiplier: Optional[str] = "100"
+    total_fees: Optional[str] = "0"
     tick_size: Optional[str] = "0.01"
     include_fees_in_tp: bool = False
     custom_tp_pct: Optional[str] = None
     target_pcts: Optional[List[str]] = None
     debit_mode: str = "MAX_PROFIT_PCT"
+    collar_close_mode: str = "CLOSE_ALL_OPTIONS"
     current_close_price: Optional[str] = None
     spot_price: Optional[str] = None
     price_source: str = "MID"
@@ -383,7 +385,7 @@ def health():
     return {
         "status": "ok",
         "version": APP_VERSION,
-        "app": "Lawrence 期權策略工作台 V2.2.1",
+        "app": "Lawrence 期權策略工作台 V2.3.0",
         "times": format_dual_times(now),
         "today_ny": today_ny,
         "default_expiry_ny": default_future_expiry_ny(32, today_ny),
@@ -909,13 +911,150 @@ def api_upsert_quote(req: QuoteUpsertReq):
 
 # ---------- Order Check, Payoff, Take-Profit, Strategies & Rule Cards ----------
 
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _try_decimal(val: Any) -> Optional[Decimal]:
+    if val is None or str(val).strip() == "":
+        return None
+    try:
+        return d(val)
+    except Exception:
+        return None
+
+
+def _validate_order_check_req(req: OrderCheckReq) -> List[Dict[str, Any]]:
+    """Issue 04: Strict Cantonese validation of all required fields and every leg (zero silent defaults)."""
+    errors: List[Dict[str, Any]] = []
+
+    req_sym = (req.symbol or "").strip() if req.symbol is not None else None
+    leg_syms = [str(l.get("symbol", "")).strip() for l in (req.legs or []) if str(l.get("symbol", "")).strip()]
+    effective_sym = req_sym if req_sym else (leg_syms[0] if leg_syms else "")
+    if req.symbol is not None and not req_sym:
+        errors.append({"field": "symbol", "leg_index": None, "message": "請填寫標的代號（Symbol），不可留空（系統不會自動代填 XSP）。"})
+    elif not effective_sym:
+        errors.append({"field": "symbol", "leg_index": None, "message": "請填寫標的代號（Symbol），不可留空。"})
+
+    sets_d = _try_decimal(req.sets)
+    if sets_d is None:
+        errors.append({"field": "sets", "leg_index": None, "message": "請填寫組數（Sets），不可留空（系統不會自動當 1 組）。"})
+    elif sets_d <= ZERO or sets_d != sets_d.to_integral_value():
+        errors.append({"field": "sets", "leg_index": None, "message": f"組數（Sets = {req.sets}）必須為大於 0 的整數，不可填小數（如 1.5）或零。"})
+
+    mult_d = _try_decimal(req.multiplier)
+    if mult_d is None or mult_d <= ZERO:
+        errors.append({"field": "multiplier", "leg_index": None, "message": "請填寫合約乘數（Multiplier），且必須大於 0。"})
+
+    price_d = _try_decimal(req.price)
+    if price_d is None:
+        errors.append({"field": "price", "leg_index": None, "message": "請填寫每股組合淨報價（$），不可留空。"})
+    elif price_d < ZERO:
+        errors.append({"field": "price", "leg_index": None, "message": "每股組合淨報價不可為負數，請核對方向與報價。"})
+
+    if req.total_fees is not None and str(req.total_fees).strip() != "":
+        fees_d = _try_decimal(req.total_fees)
+        if fees_d is None or fees_d < ZERO:
+            errors.append({"field": "total_fees", "leg_index": None, "message": "開平總費用必須為有效數字且不可為負數。"})
+
+    if not req.legs:
+        errors.append({"field": "legs", "leg_index": None, "message": "最少需要 1 條合約腿，請新增合約腿。"})
+        return errors
+
+    for idx, leg in enumerate(req.legs):
+        leg_no = idx + 1
+        ac = str(leg.get("asset_class") or "OPTION").upper()
+        side = str(leg.get("side") or "").upper()
+        if side not in ("BUY", "SELL"):
+            errors.append({"field": "side", "leg_index": idx, "message": f"第 {leg_no} 腿：買賣方向無效，請選擇買入（BTO）或賣出（STO）。"})
+        ratio_d = _try_decimal(leg.get("ratio"))
+        if ratio_d is None:
+            errors.append({"field": "ratio", "leg_index": idx, "message": f"第 {leg_no} 腿：比例／股數不可留空。"})
+        elif ratio_d <= ZERO or ratio_d != ratio_d.to_integral_value():
+            errors.append({"field": "ratio", "leg_index": idx, "message": f"第 {leg_no} 腿：比例／股數必須為大於 0 的整數。"})
+
+        if ac == "OPTION":
+            right = str(leg.get("right") or "").upper()
+            if right not in ("CALL", "PUT"):
+                errors.append({"field": "right", "leg_index": idx, "message": f"第 {leg_no} 腿：請選擇 Call 或 Put。"})
+            k_d = _try_decimal(leg.get("strike"))
+            if k_d is None:
+                errors.append({"field": "strike", "leg_index": idx, "message": f"第 {leg_no} 腿：行使價不可留空。"})
+            elif k_d <= ZERO:
+                errors.append({"field": "strike", "leg_index": idx, "message": f"第 {leg_no} 腿：行使價必須大於 0。"})
+            exp = str(leg.get("expiry") or "").strip()
+            if not exp or not _ISO_DATE_RE.match(exp):
+                errors.append({"field": "expiry", "leg_index": idx, "message": f"第 {leg_no} 腿：到期日不可留空（請填有效日期 YYYY-MM-DD）。"})
+        else:
+            k_d = _try_decimal(leg.get("strike", leg.get("cost_basis")))
+            if k_d is None or k_d <= ZERO:
+                errors.append({"field": "strike", "leg_index": idx, "message": f"第 {leg_no} 腿：正股每股成本不可留空，且必須大於 0。"})
+
+    return errors
+
+
 @app.post("/api/order-check")
 def api_order_check(req: OrderCheckReq):
     try:
+        # Issue 04: Validate required fields & per-leg inputs BEFORE any calculation (never throw raw English "Missing decimal value"!)
+        val_errors = _validate_order_check_req(req)
+        if val_errors:
+            err_msgs = [e["message"] for e in val_errors]
+            summary_msg = "輸入欄位未完整或無效，已撤回綠燈並停止計算：" + "；".join(err_msgs)
+            stub_rec = {
+                "strategy_code": "INVALID_INPUT",
+                "strategy_name": "欄位未完整／待補齊",
+                "strategy_name_en": "Incomplete Input",
+                "cashflow_hint": "UNKNOWN",
+                "has_unbounded_risk": False,
+                "is_standard_combo": False,
+                "is_multi_expiry": False,
+                "settlement_style": "UNKNOWN",
+                "settlement_session": "UNKNOWN",
+                "contract_spec": {},
+                "physical_delivery_conflict": False,
+                "settlement_session_conflict": False,
+                "has_closing_legs": False,
+                "mixed_open_close": False,
+                "warnings": err_msgs,
+                "coverage": {},
+            }
+            blocked_pf = _blocked_payoff_response(stub_rec, summary_msg)
+            return {
+                "version": APP_VERSION,
+                "is_simulation": True,
+                "calculation_blocked": True,
+                "validation_errors": val_errors,
+                "simulation_banner": "🛑 欄位未完整或格式無效：已停止輸出損益、限價及盈虧圖",
+                "quote_clarification": {
+                    "per_share_quote": str(req.price or ""),
+                    "per_set_amount": None,
+                    "total_order_amount": None,
+                    "direction": "開倉收錢（Net Credit）" if (req.net_type or "").upper() == "CREDIT" else "開倉畀錢（Net Debit）",
+                },
+                "intent_check": {"matches_intent": False, "cashflow_conflict": False, "block_calculation": True, "alert": summary_msg, "recovery_options": []},
+                "safety": {
+                    "level": "RED",
+                    "title": "🔴 紅色警示：必填欄位未完整或數值無效（已停止計算）",
+                    "disclaimer": "請先修正上方逐項標明的紅色欄位錯誤；系統不會自動代填預設值或沿用舊結果。",
+                    "red_items": err_msgs,
+                    "yellow_items": [],
+                    "info_items": [],
+                },
+                "payoff": blocked_pf,
+                "take_profit": {
+                    "blocked": True,
+                    "reason": summary_msg,
+                    "targets": [],
+                    "closing_legs": [],
+                    "disclaimer": "請先補齊所有必填欄位。",
+                },
+                "greeks": None,
+            }
+
         sets_d = d(req.sets)
         mult_d = d(req.multiplier)
         price_d = d(req.price)
-        fees_d = d(req.total_fees)
+        fees_d = d(req.total_fees) if (req.total_fees is not None and str(req.total_fees).strip() != "") else ZERO
         allow_expired = (req.mode or "NEW_TRADE").upper() == "HISTORICAL_REVIEW"
         pledged_d = d_opt(req.already_pledged_shares)
         if pledged_d is None and req.account_id and req.legs:
@@ -947,27 +1086,27 @@ def api_order_check(req: OrderCheckReq):
             req.net_type,
             legs=req.legs,
         )
-        safety = evaluate_pre_trade_safety(
-            recognized=payoff["recognized"],
-            intent_check=intent_check,
-            payoff=payoff,
-            legs=req.legs,
-            net_type=req.net_type,
-            price=price_d,
-            sets=sets_d,
-            multiplier=mult_d,
-            total_fees=fees_d,
-            spot_price=d_opt(req.spot_price),
-            price_source=req.price_source,
-        )
 
         is_blocked = bool(payoff.get("calculation_blocked")) or bool(intent_check.get("block_calculation"))
         if is_blocked:
-            # BUG 01 / P0 HARD STOP: Do NOT output max profit, max loss, breakevens, profit targets, chart, or executable close prices!
+            safety = evaluate_pre_trade_safety(
+                recognized=payoff["recognized"],
+                intent_check=intent_check,
+                payoff=payoff,
+                legs=req.legs,
+                net_type=req.net_type,
+                price=price_d,
+                sets=sets_d,
+                multiplier=mult_d,
+                total_fees=fees_d,
+                spot_price=d_opt(req.spot_price),
+                price_source=req.price_source,
+            )
             return {
                 "version": APP_VERSION,
                 "is_simulation": True,
                 "calculation_blocked": True,
+                "validation_errors": [],
                 "simulation_banner": "🛑 核對未通過：已停止輸出損益、打和點、止賺價及盈虧圖",
                 "quote_clarification": {
                     "per_share_quote": str(price_d),
@@ -1028,25 +1167,34 @@ def api_order_check(req: OrderCheckReq):
             debit_mode=req.debit_mode,
             current_close_price=d_opt(req.current_close_price),
             max_potential_loss=d_opt(payoff.get("max_gross_loss")),
+            is_multi_expiry=bool(payoff.get("is_multi_expiry")),
+            collar_close_mode=req.collar_close_mode,
+            verified_stock_shares=d_opt(req.verified_stock_shares),
+        )
+        safety = evaluate_pre_trade_safety(
+            recognized=payoff["recognized"],
+            intent_check=intent_check,
+            payoff=payoff,
+            legs=req.legs,
+            net_type=req.net_type,
+            price=price_d,
+            sets=sets_d,
+            multiplier=mult_d,
+            total_fees=fees_d,
+            spot_price=d_opt(req.spot_price),
+            price_source=req.price_source,
+            take_profit=tp,
         )
         greeks = None
         if req.greeks_input:
-            g = req.greeks_input
-            greeks = compute_greeks(
-                right=g.get("right", "PUT"),
-                spot=float(g["spot"]) if g.get("spot") not in (None, "") else None,
-                strike=float(g["strike"]) if g.get("strike") not in (None, "") else None,
-                dte=float(g["dte"]) if g.get("dte") not in (None, "") else None,
-                iv=float(g["iv"]) if g.get("iv") not in (None, "") else None,
-                rate=float(g.get("rate", 0.045)),
-                side=g.get("side", "SELL"),
-            )
+            greeks = compute_portfolio_greeks(req.legs, sets_d, req.greeks_input)
         per_set_amt = q2(price_d * mult_d)
         total_amt = q2(price_d * mult_d * sets_d)
         return {
             "version": APP_VERSION,
             "is_simulation": True,
             "calculation_blocked": False,
+            "validation_errors": [],
             "simulation_banner": "測算預覽（未成交，絕不自動落真倉）",
             "quote_clarification": {
                 "per_share_quote": str(price_d),
@@ -1064,90 +1212,219 @@ def api_order_check(req: OrderCheckReq):
         raise HTTPException(status_code=400, detail=str(exc))
 
 
+_OCR_MON_MAP = {
+    "JAN": "01", "FEB": "02", "MAR": "03", "APR": "04",
+    "MAY": "05", "JUN": "06", "JUL": "07", "AUG": "08",
+    "SEP": "09", "OCT": "10", "NOV": "11", "DEC": "12",
+}
+
+
+def _parse_ocr_date(segment: str) -> Optional[str]:
+    """Issue 03: Parse YYYY-MM-DD, Dec31'26, Dec 31 2026, 31Dec26, MM/DD/YYYY cleanly (NEVER misparse Dec31'26 as 2031-12-01!)."""
+    s = (segment or "").strip()
+    if not s:
+        return None
+    u = s.upper()
+    # 1. ISO YYYY-MM-DD or YYYY/MM/DD
+    m = re.search(r"\b(20\d{2})[-/](\d{1,2})[-/](\d{1,2})\b", u)
+    if m:
+        yr, mo, dy = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if 1 <= mo <= 12 and 1 <= dy <= 31:
+            return f"{yr:04d}-{mo:02d}-{dy:02d}"
+    # 2. Month-Day-Year: Dec31'26, Dec 31 '26, Dec 31, 2026, DEC 31 26
+    m = re.search(r"\b(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)\s*(\d{1,2})(?:\s*,?\s*'|\s*,\s*|\s+)(\d{2,4})\b", u)
+    if m:
+        mo = _OCR_MON_MAP[m.group(1)]
+        dy = int(m.group(2))
+        yr_s = m.group(3)
+        yr = int(f"20{yr_s}") if len(yr_s) == 2 else int(yr_s)
+        if 1 <= dy <= 31 and 2000 <= yr <= 2099:
+            return f"{yr:04d}-{mo}-{dy:02d}"
+    # 3. Day-Month-Year: 31Dec26, 31 Dec '26, 31Dec2026 (strictly preceded by non-letter, day 1..31, year 2 or 4 digits)
+    m = re.search(r"\b(\d{1,2})\s*(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)\s*'?(\d{2,4})\b", u)
+    if m:
+        dy = int(m.group(1))
+        mo = _OCR_MON_MAP[m.group(2)]
+        yr_s = m.group(3)
+        yr = int(f"20{yr_s}") if len(yr_s) == 2 else int(yr_s)
+        if 1 <= dy <= 31 and 2000 <= yr <= 2099:
+            return f"{yr:04d}-{mo}-{dy:02d}"
+    # 4. US MM/DD/YYYY or MM/DD/YY
+    m = re.search(r"\b(\d{1,2})/(\d{1,2})/(\d{2,4})\b", u)
+    if m:
+        mo, dy = int(m.group(1)), int(m.group(2))
+        yr_s = m.group(3)
+        yr = int(f"20{yr_s}") if len(yr_s) == 2 else int(yr_s)
+        if 1 <= mo <= 12 and 1 <= dy <= 31 and 2000 <= yr <= 2099:
+            return f"{yr:04d}-{mo:02d}-{dy:02d}"
+    return None
+
+
 @app.post("/api/ocr/parse-text")
 def api_ocr_parse_text(req: OcrTextParseReq):
-    """Local-only IBKR / Futu screenshot text parser (zero third-party API calls).
-    Leaves uncertain fields blank (None) — NEVER fabricates numbers.
+    """Local-only IBKR / Futu screenshot text parser (Issue 03 upgrade).
+    - Correctly parses Dec31'26 -> 2026-12-31.
+    - Parses multi-leg English option text line-by-line into `legs[]`.
+    - Detects incomplete multi-leg combos and blocks single-leg apply (`can_apply=False`).
+    - NEVER treats Bid, Ask, Last, or order/limit price as executed fill price (`average_price`).
     """
     text = (req.raw_text or "").strip()
     if not text:
         raise HTTPException(status_code=400, detail="請貼上本機 OCR 文字或券商摘要文字")
 
-    # Strip potential account numbers / sensitive IDs before returning preview
     redacted = re.sub(r"\b[UD]\d{6,10}\b", "[已遮罩帳號]", text)
     upper = text.upper()
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
 
-    # Extract fields conservatively; leave None if uncertain
-    sym_m = re.search(r"\b([A-Z]{1,5})\s+(?:20\d{2}[-/]\d{2}[-/]\d{2}|\d{2}[A-Z]{3}\d{2}|(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)\s*\d{1,2})", upper)
-    symbol = sym_m.group(1) if sym_m else None
+    # Symbol extraction (exclude common English action/month/quote keywords)
+    stop_words = {
+        "BUY", "SELL", "BTO", "STO", "BTC", "STC", "LONG", "SHORT", "PUT", "CALL",
+        "BID", "ASK", "LAST", "AVG", "FILL", "NET", "CREDIT", "DEBIT", "QTY", "BULL", "BEAR",
+        "IRON", "CONDOR", "SPREAD", "ACCOUNT", "LIMIT", "ORDER", "MULT",
+        *_OCR_MON_MAP.keys(),
+    }
+    symbol = None
+    sym_m = re.search(
+        r"\b([A-Z]{1,5})\s+(?:20\d{2}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}\s*(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)|(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)\s*\d{1,2})",
+        upper,
+    )
+    if sym_m and sym_m.group(1) not in stop_words:
+        symbol = sym_m.group(1)
 
-    exp_iso = None
-    iso_m = re.search(r"\b(20\d{2})[-/](\d{2})[-/](\d{2})\b", text)
-    if iso_m:
-        exp_iso = f"{iso_m.group(1)}-{iso_m.group(2)}-{iso_m.group(3)}"
-    else:
-        mon_map = {"JAN": "01", "FEB": "02", "MAR": "03", "APR": "04", "MAY": "05", "JUN": "06", "JUL": "07", "AUG": "08", "SEP": "09", "OCT": "10", "NOV": "11", "DEC": "12"}
-        ib_m = re.search(r"\b(\d{1,2})\s*(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)\s*'?(\d{2,4})\b", upper)
-        if ib_m:
-            day = ib_m.group(1).zfill(2)
-            mon = mon_map[ib_m.group(2)]
-            yr = ib_m.group(3)
-            yr = f"20{yr}" if len(yr) == 2 else yr
-            exp_iso = f"{yr}-{mon}-{day}"
+    global_exp = _parse_ocr_date(text)
 
-    strike_m = re.search(r"\b(\d{1,5}(?:\.\d{1,2})?)\s*(PUT|CALL|P|C)\b", upper)
-    strike = strike_m.group(1) if strike_m else None
-    right = None
-    if strike_m:
-        right = "PUT" if strike_m.group(2) in ("PUT", "P") else "CALL"
-    elif "PUT" in upper or "認沽" in text:
-        right = "PUT"
-    elif "CALL" in upper or "認購" in text:
-        right = "CALL"
+    # Parse all option legs line-by-line
+    parsed_legs: List[Dict[str, Any]] = []
+    leg_line_re = re.compile(
+        r"\b(SELL|BUY|STO|BTO|SHORT|LONG)\b\s*(?:(\d+)\s+)?.*?\b(\d{1,5}(?:\.\d{1,2})?)\s*(PUT|CALL|P|C)\b(?:\s*\((\d+)\))?",
+        re.IGNORECASE,
+    )
+    for ln in lines:
+        # Skip pure quote summary lines or pure header lines like "NVDA Dec31'26 155/145 Bull Put"
+        if re.search(r"\b\d+(?:\.\d+)?/\d+(?:\.\d+)?\b", ln):
+            continue
+        m_leg = leg_line_re.search(ln)
+        if m_leg:
+            raw_side, raw_qty, raw_strike, raw_right, raw_mult = m_leg.groups()
+            s_u = raw_side.upper()
+            side_val = "SELL" if s_u in ("SELL", "STO", "SHORT") else "BUY"
+            right_val = "PUT" if raw_right.upper() in ("PUT", "P") else "CALL"
+            leg_exp = _parse_ocr_date(ln) or global_exp
+            mult_val = raw_mult or None
+            if not mult_val:
+                mm = re.search(r"(?:MULT|MULTIPLIER|乘數)[:：\s]*(\d+)", ln, re.IGNORECASE)
+                if mm:
+                    mult_val = mm.group(1)
+            parsed_legs.append({
+                "asset_class": "OPTION",
+                "symbol": symbol,
+                "expiry": leg_exp,
+                "strike": raw_strike,
+                "right": right_val,
+                "side": side_val,
+                "ratio": str(abs(int(raw_qty))) if raw_qty else "1",
+                "multiplier": mult_val or "100",
+                "raw_line": ln,
+            })
 
-    side = None
-    if re.search(r"\b(SELL|STO|SHORT)\b|賣出|沽出", text, re.IGNORECASE):
-        side = "SELL"
-    elif re.search(r"\b(BUY|BTO|LONG)\b|買入", text, re.IGNORECASE):
-        side = "BUY"
+    # Fallback for single-line IBKR/Futu summary where action comes AFTER strike (e.g. "XSP 2027-01-15 580 PUT SELL Qty: 2 Avg: 1.85")
+    if not parsed_legs:
+        strike_m = re.search(r"\b(\d{1,5}(?:\.\d{1,2})?)\s*(PUT|CALL|P|C)\b", upper)
+        side_fb = None
+        if re.search(r"\b(SELL|STO|SHORT)\b|賣出|沽出", text, re.IGNORECASE):
+            side_fb = "SELL"
+        elif re.search(r"\b(BUY|BTO|LONG)\b|買入", text, re.IGNORECASE):
+            side_fb = "BUY"
+        if strike_m and side_fb:
+            r_fb = "PUT" if strike_m.group(2) in ("PUT", "P") else "CALL"
+            mm_all = re.search(r"(?:MULT|MULTIPLIER|乘數)[:：\s]*(\d+)", text, re.IGNORECASE)
+            parsed_legs.append({
+                "asset_class": "OPTION",
+                "symbol": symbol,
+                "expiry": global_exp,
+                "strike": strike_m.group(1),
+                "right": r_fb,
+                "side": side_fb,
+                "ratio": "1",
+                "multiplier": mm_all.group(1) if mm_all else "100",
+                "raw_line": text,
+            })
+
+    # Detect multi-leg expectations from header/text so missing legs are NEVER silently applied as single-leg!
+    expected_legs = 1
+    slash_strikes = re.search(r"\b\d+(?:\.\d+)?/\d+(?:\.\d+)?(?:/\d+(?:\.\d+)?/\d+(?:\.\d+)?)?\b", text)
+    if re.search(r"\b(IRON\s*CONDOR|IRON\s*BUTTERFLY|CONDOR|BUTTERFLY)\b", upper):
+        expected_legs = 4
+    elif slash_strikes:
+        expected_legs = max(2, len(slash_strikes.group(0).split("/")))
+    elif re.search(r"\b(BULL\s*PUT|BEAR\s*PUT|BULL\s*CALL|BEAR\s*CALL|VERTICAL|SPREAD|STRADDLE|STRANGLE|COLLAR|DIAGONAL|CALENDAR)\b", upper):
+        expected_legs = 2
+
+    any_leg_incomplete = any(not (l.get("strike") and l.get("right") and l.get("side") and l.get("expiry")) for l in parsed_legs)
+    missing_legs_detected = len(parsed_legs) < expected_legs
+    complete_combo = (len(parsed_legs) >= expected_legs) and (len(parsed_legs) > 0) and (not any_leg_incomplete)
+    can_apply = complete_combo
+
+    incomplete_warning = None
+    if missing_legs_detected:
+        incomplete_warning = (
+            f"偵測到多腿組合文字（預期至少 {expected_legs} 條腿），但只成功解析出 {len(parsed_legs)} 條完整腿；"
+            "已阻止套入單腿，請補齊缺漏腿文字或手動於核對畫面逐腿核實。"
+        )
+    elif any_leg_incomplete or not parsed_legs:
+        incomplete_warning = "部分合約腿缺少到期日、行使價或買賣方向，已阻止直接套入，請先核對補齊。"
 
     net_type = None
     if re.search(r"\bCREDIT\b|淨收|收錢", text, re.IGNORECASE):
         net_type = "CREDIT"
     elif re.search(r"\bDEBIT\b|淨付|畀錢", text, re.IGNORECASE):
         net_type = "DEBIT"
+    elif re.search(r"\b(BULL\s*PUT|BEAR\s*CALL)\b", upper):
+        net_type = "CREDIT"
+    elif re.search(r"\b(BEAR\s*PUT|BULL\s*CALL)\b", upper):
+        net_type = "DEBIT"
 
     qty_m = re.search(r"(?:QTY|QUANTITY|數量|張數)[:：\s]*([+-]?\d+)", text, re.IGNORECASE)
     quantity = str(abs(int(qty_m.group(1)))) if qty_m else None
 
-    avg_m = re.search(r"(?:AVG|AVERAGE|均價|成交價|PRICE|價格|NET)[:：\s]*\$?(\d+(?:\.\d{1,4})?)", text, re.IGNORECASE)
+    # Issue 03: ONLY parse explicit executed fill / average price — NEVER treat Bid, Ask, Last, or Limit/Order price as fill!
+    avg_m = re.search(r"\b(?:AVG|AVERAGE|FILL|EXECUTED|均價|成交價)(?:\s*PRICE)?[:：\s]*\$?(\d+(?:\.\d{1,4})?)", text, re.IGNORECASE)
     avg_price = avg_m.group(1) if avg_m else None
 
-    bid_m = re.search(r"(?:BID|買價)[:：\s]*\$?(\d+(?:\.\d{1,4})?)", text, re.IGNORECASE)
-    ask_m = re.search(r"(?:ASK|賣價)[:：\s]*\$?(\d+(?:\.\d{1,4})?)", text, re.IGNORECASE)
+    bid_m = re.search(r"\b(?:BID|買價)[:：\s]*\$?(\d+(?:\.\d{1,4})?)", text, re.IGNORECASE)
+    ask_m = re.search(r"\b(?:ASK|賣價)[:：\s]*\$?(\d+(?:\.\d{1,4})?)", text, re.IGNORECASE)
+    last_m = re.search(r"\b(?:LAST|現價|最新價)[:：\s]*\$?(\d+(?:\.\d{1,4})?)", text, re.IGNORECASE)
     mult_m = re.search(r"(?:MULT|MULTIPLIER|乘數)[:：\s]*(\d+)", text, re.IGNORECASE)
+    first_leg = parsed_legs[0] if parsed_legs else {}
+    mult_out = mult_m.group(1) if mult_m else (first_leg.get("multiplier") if re.search(r"\(\d+\)", text) else None)
 
     after_hours = req.is_after_hours if req.is_after_hours is not None else (not is_ny_regular_market_hours())
     return {
         "local_only": True,
         "requires_manual_verification": True,
         "after_hours_flag": after_hours,
-        "quote_status_label": "收市報價／非即時行情" if after_hours else "截圖參考價（非即時自動報價，請核對實時 Bid/Ask）",
+        "quote_status_label": "收市報價／非即時行情" if after_hours else "截圖參考價（非即時自動報價，請核對實時 Bid/Ask；Bid/Ask/Last 絕不自動當作成交價）",
         "redacted_preview": redacted,
+        "expected_leg_count": expected_legs,
+        "complete_combo": complete_combo,
+        "can_apply": can_apply,
+        "incomplete_warning": incomplete_warning,
+        "legs": parsed_legs,
         "fields": {
             "symbol": symbol,
-            "expiry": exp_iso,
-            "strike": strike,
-            "right": right,
-            "side": side,
+            "expiry": first_leg.get("expiry") or global_exp,
+            "strike": first_leg.get("strike"),
+            "right": first_leg.get("right"),
+            "side": first_leg.get("side"),
             "quantity": quantity,
             "average_price": avg_price,
             "bid": bid_m.group(1) if bid_m else None,
             "ask": ask_m.group(1) if ask_m else None,
+            "last": last_m.group(1) if last_m else None,
             "net_type": net_type,
-            "multiplier": mult_m.group(1) if mult_m else None,
+            "multiplier": mult_out,
         },
-        "privacy_note": "所有解析均於本機完成，絕不會將截圖、帳號或財務資料傳送至第三方服務；無法確認的欄位已留空，絕不編造數字。",
+        "privacy_note": "所有解析均於本機完成，絕不會將截圖、帳號或財務資料傳送至第三方服務；無法確認的欄位已留空，且絕不將 Bid/Ask/Last 或委託價當作成交價。",
     }
 
 

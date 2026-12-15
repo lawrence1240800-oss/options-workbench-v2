@@ -426,7 +426,7 @@ class TestV21QASuite(unittest.TestCase):
             self.assertEqual(len(dash_b["trades"]), 0)
 
             sec = self.client.get("/api/security/status", headers={"X-Workspace-Id": ws_a}).json()
-            self.assertEqual(sec["version"], "2.3.0")
+            self.assertEqual(sec["version"], "2.3.1")
             self.assertTrue(sec["multi_user_isolated"])
             self.assertTrue(sec["friends_cannot_see_your_trades"])
             self.assertFalse(sec["third_party_api_keys_exposed"])

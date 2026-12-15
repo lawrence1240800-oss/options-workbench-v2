@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <title>Lawrence 期權策略工作台 V2.3.0</title>
+  <title>Lawrence 期權策略工作台 V2.3.1</title>
   <link rel="manifest" href="/static/manifest.webmanifest" />
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
@@ -11,7 +11,7 @@
   <div class="app-shell">
     <!-- Top Safety & Mode Ribbon -->
     <div class="safety-ribbon">
-      <span>🛡️ <strong>Options Workbench V2.3.0</strong>｜僅供個人記錄、研究與模擬，絕不自動落真倉、不連券商下單｜多用戶獨立空間隔離</span>
+      <span>🛡️ <strong>Options Workbench V2.3.1</strong>｜僅供個人記錄、研究與模擬，絕不自動落真倉、不連券商下單｜多用戶獨立空間隔離</span>
       <div class="ribbon-toggles">
         <button id="btnToggleSimple" class="pill-btn active" type="button">簡易模式：開</button>
         <button id="btnToggleTeach" class="pill-btn active" type="button">教學提示：開</button>
@@ -22,7 +22,7 @@
     <header class="top-header">
       <div class="brand-row">
         <div>
-          <h1 class="brand-title">Lawrence 期權策略工作台 <span class="badge-v2">V2.3.0</span></h1>
+          <h1 class="brand-title">Lawrence 期權策略工作台 <span class="badge-v2">V2.3.1</span></h1>
           <div id="clockBar" class="clock-bar">載入時區時間（紐約 ET / Las Vegas PT）…</div>
         </div>
         <div class="header-actions">
@@ -338,6 +338,22 @@
                   <option value="CLOSE_ALL_OPTIONS">平全部期權（保留正股｜賣 Put 將失去下方保護）</option>
                   <option value="BUY_BACK_CALL_ONLY">只買回 Short Call（保留正股及 Put 保護）</option>
                 </select>
+              </label>
+              <label id="ocCollarCallEntryWrap" class="hidden">
+                <span>單獨賣出 Short Call 實收權利金 $/股（選填；留空停算單腿目標與盈虧）</span>
+                <input id="ocCollarCallEntryCredit" type="number" step="0.01" min="0" placeholder="例 2.00（留空＝只顯示買回成本）" />
+              </label>
+              <label id="ocCollarPutEntryWrap" class="hidden">
+                <span>買入 Long Put 成本 $/股（選填，核對整組淨價用）</span>
+                <input id="ocCollarPutEntryDebit" type="number" step="0.01" min="0" placeholder="例 4.00（選填）" />
+              </label>
+              <label id="ocCollarPutCloseWrap" class="hidden">
+                <span>賣出 Put 平倉價 $/股（領口全平兩腿核對用）</span>
+                <input id="ocCollarPutClosePrice" type="number" step="0.01" min="0" placeholder="例 0.50" />
+              </label>
+              <label id="ocCollarCallCloseWrap" class="hidden">
+                <span>買回 Call 平倉價 $/股（領口全平兩腿核對用）</span>
+                <input id="ocCollarCallClosePrice" type="number" step="0.01" min="0" placeholder="例 3.00" />
               </label>
               <label class="checkbox-row">
                 <input id="ocIncludeFees" type="checkbox" />

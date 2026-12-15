@@ -276,6 +276,15 @@ def compute_payoff(
         if d(leg.get("ratio", 1), ZERO) <= ZERO:
             return _blocked_payoff_response(recognized, "合約比例（Ratio）必須大於 0，已停止正常計算，請核對腿數比例。")
 
+    # Issue D: Mixed option leg multipliers (e.g. 100 vs 50) MUST hard-stop standard spread formula & GREEN light!
+    opt_multipliers = {d(l.get("multiplier", 100), Decimal("100")) for l in opt_legs}
+    if len(opt_multipliers) > 1:
+        mult_list = " / ".join(str(m) for m in sorted(opt_multipliers))
+        return _blocked_payoff_response(
+            recognized,
+            f"已阻止計算：各期權腿合約乘數不一致（{mult_list}），可能涉及非標準或調整合約（括號數字未必代表相同交割規格）；不可套用標準價差公式、固定上限或綠燈，請逐腿向券商核實合約規格。",
+        )
+
     # 2. Expiry & 0DTE checks using America/New_York trading date
     today_ny = evaluation_date_ny or current_ny_date()
     expiry_alerts: List[str] = []
@@ -848,6 +857,10 @@ def compute_take_profit(
     is_multi_expiry: bool = False,
     collar_close_mode: str = "CLOSE_ALL_OPTIONS",
     verified_stock_shares: Optional[Decimal] = None,
+    collar_short_call_entry_credit: Optional[Decimal] = None,
+    collar_long_put_entry_debit: Optional[Decimal] = None,
+    collar_put_close_price: Optional[Decimal] = None,
+    collar_call_close_price: Optional[Decimal] = None,
 ) -> Dict[str, Any]:
     """Unified Take-Profit Calculator (V2.3).
     - Credit: Target Close Debit = C * (1 - p) [- F/N if include_fees], floored to tick_size.
@@ -1013,6 +1026,302 @@ def compute_take_profit(
             "custom_net_profit_target": None,
             "live_summary": None,
             "disclaimer": "跨期組合不可套用同到期公式或固定百分比止賺價。",
+        }
+
+    # Issue A: Unified Close Calculation Object for S13 Collar (BUY_BACK_CALL_ONLY vs CLOSE_ALL_OPTIONS)
+    if is_collar and not multi_expiry_eff:
+        tick_missing = tick_size is None or tick_size <= ZERO
+        cur_d = d_opt(current_close_price)
+        if cm == "BUY_BACK_CALL_ONLY":
+            # Closing ONLY Short Call -> ALWAYS Buy to Close (BTC) / Net Debit!
+            combo_close_summary["close_cashflow_direction"] = "淨付平倉（Net Debit｜只買回 Short Call）"
+            call_entry_d = d_opt(collar_short_call_entry_credit)
+            put_entry_d = d_opt(collar_long_put_entry_debit)
+            entry_consistency_note: Optional[str] = None
+            if call_entry_d is not None and put_entry_d is not None:
+                expected_combo_signed = call_entry_d - put_entry_d  # + = Credit, - = Debit
+                entered_combo_signed = entry_d if nt == "CREDIT" else -entry_d
+                if abs(expected_combo_signed - entered_combo_signed) > Decimal("0.01"):
+                    entry_consistency_note = (
+                        f"⚠️ 核對提示：賣 Call 實收（${q2(call_entry_d)}）與買 Put 成本（${q2(put_entry_d)}）之淨差額"
+                        f"與整組開倉淨價（{'淨收' if nt == 'CREDIT' else '淨付'} ${q2(entry_d)}）不一致，請核對單腿成交價。"
+                    )
+
+            if call_entry_d is None or call_entry_d <= ZERO:
+                # Cannot infer single-leg Call credit from whole combo Net Debit -> STOP single-leg ROI/P&L/targets,
+                # KEEP verifiable buyback cost, BTC action, Net Debit direction & retained stock+Put!
+                buyback_cf = -(cur_d * N) if (cur_d is not None and cur_d >= ZERO) else None
+                close_price_invalid = cur_d is not None and cur_d < ZERO
+                return {
+                    "blocked": False,
+                    "net_type": "CREDIT",
+                    "debit_mode": None,
+                    "single_leg_entry_missing": True,
+                    "target_scope_label": target_scope_label,
+                    "closing_action": "買返平倉（Buy to Close / Net Debit）",
+                    "closing_legs": closing_legs,
+                    "combo_close_summary": {
+                        **combo_close_summary,
+                        "entry_per_share_quote": None,
+                        "entry_per_set_amount": None,
+                        "entry_full_order_amount": None,
+                    },
+                    "tick_size": str(tick_size) if tick_size else None,
+                    "unbounded_or_no_width": True,
+                    "message": (
+                        f"整組領口開倉淨價（{'淨收' if nt == 'CREDIT' else '淨付'} ${q2(entry_d)}）無法反推單獨賣出 Short Call 原先實收幾多權利金；"
+                        "未填入「單獨賣 Call 實收權利金」前，已停止計算單腿回報率、單腿盈虧與止賺目標價，僅保留可核對之買回成本與 BTC 逐腿指示。"
+                    ),
+                    "targets": [],
+                    "custom_net_profit_target": None,
+                    "live_summary": {
+                        "option_only_scope": True,
+                        "entry_total_cashflow": None,
+                        "entry_direction": "單獨賣出 Short Call 實收權利金（未填寫，無法由整組淨價反推）",
+                        "current_close_price": str(q2(cur_d)) if (cur_d is not None and not close_price_invalid) else None,
+                        "current_close_price_invalid": close_price_invalid,
+                        "current_close_price_warning": "目前買回市價不可為負數。" if close_price_invalid else None,
+                        "current_close_cost": str(q2(cur_d * N)) if buyback_cf is not None else None,
+                        "current_close_cashflow": str(q2(buyback_cf)) if buyback_cf is not None else None,
+                        "current_gross_pnl": None,
+                        "current_net_pnl": None,
+                        "current_profit_pct": None,
+                        "current_gross_profit_pct": None,
+                        "current_net_profit_pct": None,
+                        "profit_pct_denominator": None,
+                        "profit_pct_denominator_label": None,
+                        "remaining_max_gross_profit": None,
+                        "max_potential_loss": None,
+                        "stock_combo_simulated_max_loss": str(q2(max_potential_loss)) if max_potential_loss is not None else None,
+                        "stock_combo_loss_note": (
+                            f"整體 {retained_stock_shares} 股領口組合模擬最大毛虧為 ${q2(max_potential_loss)}（另列參考，非單獨買回 Call 成本）"
+                            if max_potential_loss is not None
+                            else None
+                        ),
+                    },
+                    "disclaimer": "只買回 Short Call 屬 Buy to Close（Net Debit）；請填入單獨賣 Call 實收權利金後方計算該腿止賺限價與盈虧。",
+                }
+
+            # Explicit Short Call entry credit provided -> compute exact single-leg CREDIT BTC targets & P&L!
+            C = call_entry_d
+            max_gross = C * N
+            rows_c: List[Dict[str, Any]] = []
+            for p in targets:
+                p_d = d(p)
+                raw_limit = C * (Decimal("1") - p_d)
+                if include_fees_in_target:
+                    raw_limit = raw_limit - (F / N)
+                reachable = raw_limit >= ZERO and p_d <= Decimal("1")
+                if not reachable:
+                    limit_price = None
+                    rounded_note = "此目標無法在單腿權利金範圍內達成（買返上限低於 0）"
+                elif tick_missing:
+                    limit_price = None
+                    rounded_note = "缺少核實價位單位，僅列未取整參考值"
+                else:
+                    limit_price = round_to_tick(raw_limit, tick_size, "FLOOR")
+                    rounded_note = f"買回 Call 平倉按價位 {tick_size} 向下取整"
+                total_cf = -(limit_price * N) if limit_price is not None else None
+                est_net_pnl = ((C - limit_price) * N - F) if limit_price is not None else None
+                rows_c.append({
+                    "target_pct": str(q2(p_d * Decimal("100"))),
+                    "mode": "CREDIT_PCT",
+                    "target_gross_profit": str(q2(max_gross * p_d)),
+                    "raw_limit_per_share": str(q4(raw_limit)),
+                    "limit_price_per_share": str(limit_price) if limit_price is not None else None,
+                    "total_close_cashflow": str(q2(total_cf)) if total_cf is not None else None,
+                    "est_net_pnl_at_limit": str(q2(est_net_pnl)) if est_net_pnl is not None else None,
+                    "reachable": reachable,
+                    "rounding_note": rounded_note,
+                })
+            custom_c = None
+            if target_net_profit_dollars is not None:
+                raw_lim = C - (d(target_net_profit_dollars) + F) / N
+                reachable = raw_lim >= ZERO
+                lim = round_to_tick(raw_lim, tick_size, "FLOOR") if (reachable and not tick_missing) else None
+                est_net_at_lim = ((C - lim) * N - F) if lim is not None else None
+                custom_c = {
+                    "target_net_profit": str(q2(target_net_profit_dollars)),
+                    "raw_limit_per_share": str(q4(raw_lim)),
+                    "limit_price_per_share": str(lim) if lim is not None else None,
+                    "total_close_cashflow": str(q2(-(lim * N))) if lim is not None else None,
+                    "est_net_pnl_at_limit": str(q2(est_net_at_lim)) if est_net_at_lim is not None else None,
+                    "reachable": reachable,
+                    "note": (f"按價位 {tick_size} 向下取整後反算單腿淨賺" if (reachable and not tick_missing) else "此目標無法在單腿權利金範圍內達成"),
+                }
+            close_price_invalid = cur_d is not None and cur_d < ZERO
+            if cur_d is not None and not close_price_invalid:
+                buyback_cf = -(cur_d * N)
+                cur_gross = (C - cur_d) * N
+                cur_net = cur_gross - F
+                cur_gpct = q2((cur_gross / max_gross) * Decimal("100")) if max_gross > ZERO else None
+                cur_npct = q2((cur_net / max_gross) * Decimal("100")) if max_gross > ZERO else None
+                rem_max = max(ZERO, max_gross - cur_gross)
+            else:
+                buyback_cf = None
+                cur_gross = None
+                cur_net = None
+                cur_gpct = None
+                cur_npct = None
+                rem_max = max_gross
+            return {
+                "blocked": False,
+                "net_type": "CREDIT",
+                "debit_mode": None,
+                "single_leg_entry_missing": False,
+                "entry_consistency_note": entry_consistency_note,
+                "target_scope_label": f"計算對象：只買回 Short Call（Buy to Close / Net Debit｜按單腿實收 ${q2(C)} 計，保留正股及 Put 保護）",
+                "closing_action": "買返平倉（Buy to Close / Net Debit）",
+                "closing_legs": closing_legs,
+                "combo_close_summary": {
+                    **combo_close_summary,
+                    "entry_per_share_quote": str(q2(C)),
+                    "entry_per_set_amount": str(q2(C * d(multiplier))),
+                    "entry_full_order_amount": str(q2(C * N)),
+                },
+                "tick_size": str(tick_size) if tick_size else None,
+                "unbounded_or_no_width": False,
+                "targets": rows_c,
+                "custom_net_profit_target": custom_c,
+                "live_summary": {
+                    "option_only_scope": True,
+                    "entry_total_cashflow": str(q2(max_gross)),
+                    "entry_direction": f"單獨賣出 Short Call 實收權利金（${q2(C)}/股）",
+                    "current_close_price": str(q2(cur_d)) if (cur_d is not None and not close_price_invalid) else None,
+                    "current_close_price_invalid": close_price_invalid,
+                    "current_close_price_warning": "目前買回市價不可為負數。" if close_price_invalid else None,
+                    "current_close_cost": str(q2(cur_d * N)) if buyback_cf is not None else None,
+                    "current_close_cashflow": str(q2(buyback_cf)) if buyback_cf is not None else None,
+                    "current_gross_pnl": str(q2(cur_gross)) if cur_gross is not None else None,
+                    "current_net_pnl": str(q2(cur_net)) if cur_net is not None else None,
+                    "current_profit_pct": str(cur_gpct) if cur_gpct is not None else None,
+                    "current_gross_profit_pct": str(cur_gpct) if cur_gpct is not None else None,
+                    "current_net_profit_pct": str(cur_npct) if cur_npct is not None else None,
+                    "profit_pct_denominator": str(q2(max_gross)),
+                    "profit_pct_denominator_label": f"以單獨賣出 Short Call 毛收入 ${q2(max_gross)} 為分母",
+                    "remaining_max_gross_profit": str(q2(rem_max)),
+                    "max_potential_loss": None,
+                    "stock_combo_simulated_max_loss": str(q2(max_potential_loss)) if max_potential_loss is not None else None,
+                    "stock_combo_loss_note": (
+                        f"整體 {retained_stock_shares} 股領口組合模擬最大毛虧為 ${q2(max_potential_loss)}（另列參考，非單獨買回 Call 風險）"
+                        if max_potential_loss is not None
+                        else None
+                    ),
+                },
+                "disclaimer": "只買回 Short Call 屬 Buy to Close（Net Debit），限價單不保證成交；正股及 Long Put 維持不變。",
+            }
+
+        # CLOSE_ALL_OPTIONS on Collar: closing STC Put + BTC Call can flip between Net Credit and Net Debit!
+        put_cl = d_opt(collar_put_close_price)
+        call_cl = d_opt(collar_call_close_price)
+        open_opt_cf = (entry_d * N) if nt == "CREDIT" else -(entry_d * N)
+        if put_cl is not None and call_cl is not None:
+            if put_cl < ZERO or call_cl < ZERO:
+                close_dir_label = "報價無效（平倉價不可為負數）"
+                close_action_label = "平全部期權（STC Put ＋ BTC Call｜報價無效）"
+                close_net_cf = None
+                cur_gross = None
+                cur_net = None
+            else:
+                close_net_cf = (put_cl - call_cl) * N  # + = Net Credit, - = Net Debit
+                if close_net_cf > ZERO:
+                    close_dir_label = f"淨收平倉（Net Credit｜賣 Put ${q2(put_cl)} − 買回 Call ${q2(call_cl)} = +${q2(put_cl - call_cl)}/股）"
+                    close_action_label = "平全部期權（STC Put ＋ BTC Call｜按兩腿實價淨收 Net Credit）"
+                elif close_net_cf < ZERO:
+                    close_dir_label = f"淨付平倉（Net Debit｜賣 Put ${q2(put_cl)} − 買回 Call ${q2(call_cl)} = -${q2(call_cl - put_cl)}/股）"
+                    close_action_label = "平全部期權（STC Put ＋ BTC Call｜按兩腿實價淨付 Net Debit）"
+                else:
+                    close_dir_label = "零淨收付平倉（Even $0.00）"
+                    close_action_label = "平全部期權（STC Put ＋ BTC Call｜淨收付 $0.00）"
+                cur_gross = open_opt_cf + close_net_cf
+                cur_net = cur_gross - F
+            combo_close_summary["close_cashflow_direction"] = close_dir_label
+            return {
+                "blocked": False,
+                "net_type": "CREDIT" if (close_net_cf is not None and close_net_cf < ZERO) else "DEBIT",
+                "debit_mode": None,
+                "single_leg_entry_missing": False,
+                "collar_two_leg_mode": True,
+                "target_scope_label": target_scope_label,
+                "closing_action": close_action_label,
+                "closing_legs": closing_legs,
+                "combo_close_summary": combo_close_summary,
+                "tick_size": str(tick_size) if tick_size else None,
+                "unbounded_or_no_width": True,
+                "message": "領口平全部期權（同時 STC Put 與 BTC Call）之淨收付方向取決於兩腿實時報價差額，可能由淨收翻轉為淨付；已按實際兩腿報價計算總現金流與期權腿損益，不套用單向百分比限價表。",
+                "targets": [],
+                "custom_net_profit_target": None,
+                "live_summary": {
+                    "option_only_scope": True,
+                    "entry_total_cashflow": str(q2(open_opt_cf)),
+                    "entry_direction": "開倉兩腿期權淨收（Net Credit）" if nt == "CREDIT" else "開倉兩腿期權淨付（Net Debit）",
+                    "current_close_price": str(q2(put_cl - call_cl)) if close_net_cf is not None else None,
+                    "current_close_price_invalid": close_net_cf is None,
+                    "current_close_price_warning": "兩腿平倉價不可為負數。" if close_net_cf is None else None,
+                    "current_close_cost": str(q2(abs(close_net_cf))) if close_net_cf is not None else None,
+                    "current_close_cashflow": str(q2(close_net_cf)) if close_net_cf is not None else None,
+                    "current_gross_pnl": str(q2(cur_gross)) if cur_gross is not None else None,
+                    "current_net_pnl": str(q2(cur_net)) if cur_net is not None else None,
+                    "current_profit_pct": None,
+                    "current_gross_profit_pct": None,
+                    "current_net_profit_pct": None,
+                    "profit_pct_denominator": None,
+                    "profit_pct_denominator_label": "領口兩腿平倉方向可翻轉，請直接核對兩腿實收實付金額",
+                    "remaining_max_gross_profit": None,
+                    "max_potential_loss": None,
+                    "stock_combo_simulated_max_loss": str(q2(max_potential_loss)) if max_potential_loss is not None else None,
+                    "stock_combo_loss_note": (
+                        f"整體 {retained_stock_shares} 股領口組合模擬最大毛虧為 ${q2(max_potential_loss)}（另列參考，非單獨平期權風險）"
+                        if max_potential_loss is not None
+                        else None
+                    ),
+                },
+                "disclaimer": "領口全平期權後保留正股將失去下方 Put 保護；實際成交以券商實時兩腿 Bid/Ask 為準。",
+            }
+
+        # CLOSE_ALL_OPTIONS without 2-leg prices -> do NOT guess closing net direction solely from opening net_type!
+        combo_close_summary["close_cashflow_direction"] = "視乎賣出 Put 與買回 Call 之實際報價差額（淨收 Net Credit 或淨付 Net Debit 皆可能，不可只由開倉方向推斷）"
+        return {
+            "blocked": False,
+            "net_type": nt,
+            "debit_mode": None,
+            "single_leg_entry_missing": False,
+            "collar_two_leg_mode": True,
+            "target_scope_label": target_scope_label,
+            "closing_action": "平全部期權（STC Put ＋ BTC Call｜收付方向視兩腿實價而定）",
+            "closing_legs": closing_legs,
+            "combo_close_summary": combo_close_summary,
+            "tick_size": str(tick_size) if tick_size else None,
+            "unbounded_or_no_width": True,
+            "message": "領口策略同時包含長 Put 與短 Call，全平兩腿期權時淨價可能跨過 $0 而在淨收與淨付之間翻轉，因此不套用單向百分比限價表。請於上方填入「賣出 Put 平倉價」與「買回 Call 平倉價」以按兩腿實價核對平倉淨收付。",
+            "targets": [],
+            "custom_net_profit_target": None,
+            "live_summary": {
+                "option_only_scope": True,
+                "entry_total_cashflow": str(q2(open_opt_cf)),
+                "entry_direction": "開倉兩腿期權淨收（Net Credit）" if nt == "CREDIT" else "開倉兩腿期權淨付（Net Debit）",
+                "current_close_price": None,
+                "current_close_price_invalid": False,
+                "current_close_price_warning": None,
+                "current_close_cost": None,
+                "current_close_cashflow": None,
+                "current_gross_pnl": None,
+                "current_net_pnl": None,
+                "current_profit_pct": None,
+                "current_gross_profit_pct": None,
+                "current_net_profit_pct": None,
+                "profit_pct_denominator": None,
+                "profit_pct_denominator_label": None,
+                "remaining_max_gross_profit": None,
+                "max_potential_loss": None,
+                "stock_combo_simulated_max_loss": str(q2(max_potential_loss)) if max_potential_loss is not None else None,
+                "stock_combo_loss_note": (
+                    f"整體 {retained_stock_shares} 股領口組合模擬最大毛虧為 ${q2(max_potential_loss)}（另列參考，非單獨平期權風險）"
+                    if max_potential_loss is not None
+                    else None
+                ),
+            },
+            "disclaimer": "領口全平期權後保留正股將失去下方 Put 保護；請填寫兩腿平倉報價核對淨收付。",
         }
 
     tick_missing = tick_size is None or tick_size <= ZERO

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextvars
+import datetime
 import json
 import os
 import re
@@ -79,12 +80,12 @@ from .strategies import (
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 FRONTEND_DIR = PROJECT_ROOT / "frontend"
-APP_VERSION = "2.3.0"
+APP_VERSION = "2.3.1"
 WORKSPACE_COOKIE = "wb_workspace_id"
 CURRENT_WORKSPACE_ID: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("CURRENT_WORKSPACE_ID", default=None)
 
 app = FastAPI(
-    title="Lawrence 期權策略工作台 V2.3.0",
+    title="Lawrence 期權策略工作台 V2.3.1",
     version=APP_VERSION,
 )
 
@@ -291,6 +292,10 @@ class OrderCheckReq(BaseModel):
     target_pcts: Optional[List[str]] = None
     debit_mode: str = "MAX_PROFIT_PCT"
     collar_close_mode: str = "CLOSE_ALL_OPTIONS"
+    collar_short_call_entry_credit: Optional[str] = None
+    collar_long_put_entry_debit: Optional[str] = None
+    collar_put_close_price: Optional[str] = None
+    collar_call_close_price: Optional[str] = None
     current_close_price: Optional[str] = None
     spot_price: Optional[str] = None
     price_source: str = "MID"
@@ -385,7 +390,7 @@ def health():
     return {
         "status": "ok",
         "version": APP_VERSION,
-        "app": "Lawrence 期權策略工作台 V2.3.0",
+        "app": "Lawrence 期權策略工作台 V2.3.1",
         "times": format_dual_times(now),
         "today_ny": today_ny,
         "default_expiry_ny": default_future_expiry_ny(32, today_ny),
@@ -1170,6 +1175,10 @@ def api_order_check(req: OrderCheckReq):
             is_multi_expiry=bool(payoff.get("is_multi_expiry")),
             collar_close_mode=req.collar_close_mode,
             verified_stock_shares=d_opt(req.verified_stock_shares),
+            collar_short_call_entry_credit=d_opt(req.collar_short_call_entry_credit),
+            collar_long_put_entry_debit=d_opt(req.collar_long_put_entry_debit),
+            collar_put_close_price=d_opt(req.collar_put_close_price),
+            collar_call_close_price=d_opt(req.collar_call_close_price),
         )
         safety = evaluate_pre_trade_safety(
             recognized=payoff["recognized"],
@@ -1219,89 +1228,164 @@ _OCR_MON_MAP = {
 }
 
 
-def _parse_ocr_date(segment: str) -> Optional[str]:
-    """Issue 03: Parse YYYY-MM-DD, Dec31'26, Dec 31 2026, 31Dec26, MM/DD/YYYY cleanly (NEVER misparse Dec31'26 as 2031-12-01!)."""
-    s = (segment or "").strip()
-    if not s:
+def _normalize_ocr_text(raw: str) -> str:
+    """Issue B: Normalize curly apostrophes, primes, fullwidth punctuation & NBSP before parsing."""
+    if not raw:
+        return ""
+    trans = str.maketrans({
+        "\u2018": "'",  # ‘
+        "\u2019": "'",  # ’
+        "\u201a": "'",  # ‚
+        "\u201b": "'",  # ‛
+        "\u2032": "'",  # ′
+        "\u02bc": "'",  # ʼ
+        "\uff07": "'",  # ＇
+        "`": "'",
+        "\uff08": "(",  # （
+        "\uff09": ")",  # ）
+        "\uff0f": "/",  # ／
+        "\uff1a": ":",  # ：
+        "\u00a0": " ",  # NBSP
+        "\u2013": "-",  # –
+        "\u2014": "-",  # —
+    })
+    return raw.translate(trans)
+
+
+def _validate_calendar_date(yr: int, mo: int, dy: int) -> Optional[str]:
+    try:
+        dt = datetime.date(yr, mo, dy)
+        if 2000 <= dt.year <= 2099:
+            return dt.isoformat()
+    except ValueError:
         return None
+    return None
+
+
+def _parse_ocr_date_detailed(segment: str) -> Dict[str, Optional[str]]:
+    """Issue B: Strict broker date parser with normalization, calendar validation & ambiguity detection.
+    - Handles straight & curly apostrophes (Dec31'26, Dec31’26, Dec31‘26, Dec 31, 2026 -> 2026-12-31).
+    - Rejects impossible calendar dates (e.g. Feb30'26 -> date_error).
+    - Rejects ambiguous numeric dates (e.g. 04/05/26 -> date_error).
+    - Never misparses 'Sell 1 Dec31'26' as '1 Dec 31' (2031-12-01)!
+    """
+    s = _normalize_ocr_text(segment).strip()
+    if not s:
+        return {"date": None, "error": None}
     u = s.upper()
+
     # 1. ISO YYYY-MM-DD or YYYY/MM/DD
     m = re.search(r"\b(20\d{2})[-/](\d{1,2})[-/](\d{1,2})\b", u)
     if m:
         yr, mo, dy = int(m.group(1)), int(m.group(2)), int(m.group(3))
-        if 1 <= mo <= 12 and 1 <= dy <= 31:
-            return f"{yr:04d}-{mo:02d}-{dy:02d}"
+        iso = _validate_calendar_date(yr, mo, dy)
+        if iso:
+            return {"date": iso, "error": None}
+        return {"date": None, "error": f"偵測到不可能日期（{m.group(0)}），已阻止套入，請人工核對到期日。"}
+
     # 2. Month-Day-Year: Dec31'26, Dec 31 '26, Dec 31, 2026, DEC 31 26
-    m = re.search(r"\b(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)\s*(\d{1,2})(?:\s*,?\s*'|\s*,\s*|\s+)(\d{2,4})\b", u)
+    m = re.search(
+        r"\b(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)\s*(\d{1,2})(?:\s*,?\s*'|\s*,\s*|\s+)(\d{2,4})\b",
+        u,
+    )
     if m:
-        mo = _OCR_MON_MAP[m.group(1)]
+        mo = int(_OCR_MON_MAP[m.group(1)])
         dy = int(m.group(2))
         yr_s = m.group(3)
         yr = int(f"20{yr_s}") if len(yr_s) == 2 else int(yr_s)
-        if 1 <= dy <= 31 and 2000 <= yr <= 2099:
-            return f"{yr:04d}-{mo}-{dy:02d}"
-    # 3. Day-Month-Year: 31Dec26, 31 Dec '26, 31Dec2026 (strictly preceded by non-letter, day 1..31, year 2 or 4 digits)
-    m = re.search(r"\b(\d{1,2})\s*(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)\s*'?(\d{2,4})\b", u)
+        iso = _validate_calendar_date(yr, mo, dy)
+        if iso:
+            return {"date": iso, "error": None}
+        return {"date": None, "error": f"偵測到不可能日期（{m.group(0)}），已阻止套入，請人工核對到期日。"}
+
+    # 3. Day-Month-Year: 31Dec26, 31 Dec '26, 31Dec2026 (MUST NOT follow SELL/BUY qty like 'Sell 1 Dec31')
+    m = re.search(
+        r"(?<!\bSELL\s)(?<!\bBUY\s)\b(\d{1,2})\s*(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)\s*'?(\d{2,4})\b",
+        u,
+    )
     if m:
         dy = int(m.group(1))
-        mo = _OCR_MON_MAP[m.group(2)]
+        mo = int(_OCR_MON_MAP[m.group(2)])
         yr_s = m.group(3)
         yr = int(f"20{yr_s}") if len(yr_s) == 2 else int(yr_s)
-        if 1 <= dy <= 31 and 2000 <= yr <= 2099:
-            return f"{yr:04d}-{mo}-{dy:02d}"
-    # 4. US MM/DD/YYYY or MM/DD/YY
+        iso = _validate_calendar_date(yr, mo, dy)
+        if iso:
+            return {"date": iso, "error": None}
+        return {"date": None, "error": f"偵測到不可能日期（{m.group(0)}），已阻止套入，請人工核對到期日。"}
+
+    # 4. Numeric slash date MM/DD/YY or DD/MM/YY -> reject ambiguous (both <= 12) and validate calendar!
     m = re.search(r"\b(\d{1,2})/(\d{1,2})/(\d{2,4})\b", u)
     if m:
-        mo, dy = int(m.group(1)), int(m.group(2))
+        a, b = int(m.group(1)), int(m.group(2))
         yr_s = m.group(3)
         yr = int(f"20{yr_s}") if len(yr_s) == 2 else int(yr_s)
-        if 1 <= mo <= 12 and 1 <= dy <= 31 and 2000 <= yr <= 2099:
-            return f"{yr:04d}-{mo:02d}-{dy:02d}"
-    return None
+        if 1 <= a <= 12 and 1 <= b <= 12 and a != b:
+            return {"date": None, "error": f"偵測到有歧義的數字日期（{m.group(0)}，無法分辨月/日還是日/月），已阻止套入，請改用 YYYY-MM-DD 或明確月份英文。"}
+        if 1 <= a <= 12 and 13 <= b <= 31:
+            iso = _validate_calendar_date(yr, a, b)
+            return {"date": iso, "error": None if iso else f"偵測到不可能日期（{m.group(0)}），已阻止套入。"}
+        if 13 <= a <= 31 and 1 <= b <= 12:
+            iso = _validate_calendar_date(yr, b, a)
+            return {"date": iso, "error": None if iso else f"偵測到不可能日期（{m.group(0)}），已阻止套入。"}
+        if a == b and 1 <= a <= 12:
+            iso = _validate_calendar_date(yr, a, b)
+            return {"date": iso, "error": None if iso else f"偵測到不可能日期（{m.group(0)}），已阻止套入。"}
+        return {"date": None, "error": f"偵測到不可能日期（{m.group(0)}），已阻止套入，請人工核對到期日。"}
+
+    return {"date": None, "error": None}
+
+
+def _parse_ocr_date(segment: str) -> Optional[str]:
+    return _parse_ocr_date_detailed(segment)["date"]
 
 
 @app.post("/api/ocr/parse-text")
 def api_ocr_parse_text(req: OcrTextParseReq):
-    """Local-only IBKR / Futu screenshot text parser (Issue 03 upgrade).
-    - Correctly parses Dec31'26 -> 2026-12-31.
-    - Parses multi-leg English option text line-by-line into `legs[]`.
-    - Detects incomplete multi-leg combos and blocks single-leg apply (`can_apply=False`).
+    """Local-only IBKR / Futu screenshot text parser (V2.3.1 Issues B & D).
+    - Normalizes straight & curly apostrophes (Dec31’26 / Dec31'26 -> 2026-12-31).
+    - Rejects impossible or ambiguous dates; preserves per-leg expiries on valid multi-expiry combos.
+    - Parses all option legs line-by-line into `legs[]` and checks per-leg multipliers / spec tokens.
+    - Blocks apply on missing legs, date errors, or mixed/non-standard multipliers (e.g. (100) vs (50)).
     - NEVER treats Bid, Ask, Last, or order/limit price as executed fill price (`average_price`).
     """
-    text = (req.raw_text or "").strip()
-    if not text:
+    raw_original = (req.raw_text or "").strip()
+    if not raw_original:
         raise HTTPException(status_code=400, detail="請貼上本機 OCR 文字或券商摘要文字")
 
+    text = _normalize_ocr_text(raw_original)
     redacted = re.sub(r"\b[UD]\d{6,10}\b", "[已遮罩帳號]", text)
     upper = text.upper()
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
 
-    # Symbol extraction (exclude common English action/month/quote keywords)
     stop_words = {
         "BUY", "SELL", "BTO", "STO", "BTC", "STC", "LONG", "SHORT", "PUT", "CALL",
         "BID", "ASK", "LAST", "AVG", "FILL", "NET", "CREDIT", "DEBIT", "QTY", "BULL", "BEAR",
-        "IRON", "CONDOR", "SPREAD", "ACCOUNT", "LIMIT", "ORDER", "MULT",
+        "IRON", "CONDOR", "SPREAD", "ACCOUNT", "LIMIT", "ORDER", "MULT", "DIAGONAL", "CALENDAR",
         *_OCR_MON_MAP.keys(),
     }
     symbol = None
     sym_m = re.search(
-        r"\b([A-Z]{1,5})\s+(?:20\d{2}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}\s*(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)|(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)\s*\d{1,2})",
+        r"\b([A-Z]{1,5})\s+(?:20\d{2}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}/\d{1,2}/\d{2,4}|\d{1,2}\s*(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)|(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)\s*\d{1,2}|DIAGONAL|CALENDAR|BULL|BEAR|IRON|STRADDLE|STRANGLE|COLLAR)",
         upper,
     )
     if sym_m and sym_m.group(1) not in stop_words:
         symbol = sym_m.group(1)
 
-    global_exp = _parse_ocr_date(text)
+    global_date_res = _parse_ocr_date_detailed(text)
+    global_exp = global_date_res["date"]
+    date_errors: List[str] = []
+    if global_date_res["error"]:
+        date_errors.append(global_date_res["error"])
 
-    # Parse all option legs line-by-line
+    # Parse all option legs line-by-line (preserving each leg's own expiry & multiplier!)
     parsed_legs: List[Dict[str, Any]] = []
     leg_line_re = re.compile(
         r"\b(SELL|BUY|STO|BTO|SHORT|LONG)\b\s*(?:(\d+)\s+)?.*?\b(\d{1,5}(?:\.\d{1,2})?)\s*(PUT|CALL|P|C)\b(?:\s*\((\d+)\))?",
         re.IGNORECASE,
     )
     for ln in lines:
-        # Skip pure quote summary lines or pure header lines like "NVDA Dec31'26 155/145 Bull Put"
-        if re.search(r"\b\d+(?:\.\d+)?/\d+(?:\.\d+)?\b", ln):
+        # Skip header summary lines containing slash-separated strikes (e.g. "155/145"), NOT slash dates!
+        if re.search(r"\b\d+(?:\.\d+)?/\d+(?:\.\d+)?\b", ln) and not re.search(r"\b\d{1,2}/\d{1,2}/\d{2,4}\b", ln):
             continue
         m_leg = leg_line_re.search(ln)
         if m_leg:
@@ -1309,7 +1393,10 @@ def api_ocr_parse_text(req: OcrTextParseReq):
             s_u = raw_side.upper()
             side_val = "SELL" if s_u in ("SELL", "STO", "SHORT") else "BUY"
             right_val = "PUT" if raw_right.upper() in ("PUT", "P") else "CALL"
-            leg_exp = _parse_ocr_date(ln) or global_exp
+            ld = _parse_ocr_date_detailed(ln)
+            if ld["error"] and ld["error"] not in date_errors:
+                date_errors.append(ld["error"])
+            leg_exp = ld["date"] or (None if ld["error"] else global_exp)
             mult_val = raw_mult or None
             if not mult_val:
                 mm = re.search(r"(?:MULT|MULTIPLIER|乘數)[:：\s]*(\d+)", ln, re.IGNORECASE)
@@ -1324,10 +1411,11 @@ def api_ocr_parse_text(req: OcrTextParseReq):
                 "side": side_val,
                 "ratio": str(abs(int(raw_qty))) if raw_qty else "1",
                 "multiplier": mult_val or "100",
+                "raw_spec_token": f"({raw_mult})" if raw_mult else None,
                 "raw_line": ln,
             })
 
-    # Fallback for single-line IBKR/Futu summary where action comes AFTER strike (e.g. "XSP 2027-01-15 580 PUT SELL Qty: 2 Avg: 1.85")
+    # Fallback for single-line IBKR/Futu summary where action comes AFTER strike
     if not parsed_legs:
         strike_m = re.search(r"\b(\d{1,5}(?:\.\d{1,2})?)\s*(PUT|CALL|P|C)\b", upper)
         side_fb = None
@@ -1347,12 +1435,15 @@ def api_ocr_parse_text(req: OcrTextParseReq):
                 "side": side_fb,
                 "ratio": "1",
                 "multiplier": mm_all.group(1) if mm_all else "100",
+                "raw_spec_token": None,
                 "raw_line": text,
             })
 
-    # Detect multi-leg expectations from header/text so missing legs are NEVER silently applied as single-leg!
+    # Detect multi-leg expectations from header/text
     expected_legs = 1
-    slash_strikes = re.search(r"\b\d+(?:\.\d+)?/\d+(?:\.\d+)?(?:/\d+(?:\.\d+)?/\d+(?:\.\d+)?)?\b", text)
+    slash_strikes = re.search(r"(?<!/)\b\d+(?:\.\d+)?/\d+(?:\.\d+)?(?:/\d+(?:\.\d+)?/\d+(?:\.\d+)?)?\b(?!/)", text)
+    if slash_strikes and re.search(r"\b\d{1,2}/\d{1,2}/\d{2,4}\b", slash_strikes.group(0)):
+        slash_strikes = None
     if re.search(r"\b(IRON\s*CONDOR|IRON\s*BUTTERFLY|CONDOR|BUTTERFLY)\b", upper):
         expected_legs = 4
     elif slash_strikes:
@@ -1360,19 +1451,49 @@ def api_ocr_parse_text(req: OcrTextParseReq):
     elif re.search(r"\b(BULL\s*PUT|BEAR\s*PUT|BULL\s*CALL|BEAR\s*CALL|VERTICAL|SPREAD|STRADDLE|STRANGLE|COLLAR|DIAGONAL|CALENDAR)\b", upper):
         expected_legs = 2
 
+    # Issue D: Check per-leg multiplier conflict or non-standard multiplier (e.g. (100) vs (50))!
+    leg_mults = {str(l.get("multiplier")) for l in parsed_legs if l.get("multiplier")}
+    non_standard_mults = {m for m in leg_mults if m != "100"}
+    multiplier_conflict = (len(leg_mults) > 1) or bool(non_standard_mults)
+
+    # Check if header strategy expects same-expiry vs mismatched dates on standard vertical spread
+    leg_expiries = {l.get("expiry") for l in parsed_legs if l.get("expiry")}
+    strategy_date_conflict = (
+        len(leg_expiries) > 1
+        and bool(re.search(r"\b(BULL\s*PUT|BEAR\s*PUT|BULL\s*CALL|BEAR\s*CALL|VERTICAL)\b", upper))
+        and not bool(re.search(r"\b(DIAGONAL|CALENDAR)\b", upper))
+    )
+
     any_leg_incomplete = any(not (l.get("strike") and l.get("right") and l.get("side") and l.get("expiry")) for l in parsed_legs)
     missing_legs_detected = len(parsed_legs) < expected_legs
-    complete_combo = (len(parsed_legs) >= expected_legs) and (len(parsed_legs) > 0) and (not any_leg_incomplete)
+    has_date_error = bool(date_errors) or strategy_date_conflict
+    complete_combo = (
+        (len(parsed_legs) >= expected_legs)
+        and (len(parsed_legs) > 0)
+        and (not any_leg_incomplete)
+        and (not has_date_error)
+        and (not multiplier_conflict)
+    )
     can_apply = complete_combo
 
-    incomplete_warning = None
+    warnings_out: List[str] = []
+    if date_errors:
+        warnings_out.extend(date_errors)
+    if strategy_date_conflict:
+        warnings_out.append("標題標示標準垂直價差，但各腿到期日不一致（與策略矛盾），已阻止直接套入，請核對到期日。")
+    if multiplier_conflict:
+        mult_desc = " / ".join(sorted(leg_mults))
+        warnings_out.append(
+            f"偵測到各腿乘數／合約規格衝突或非標準（{mult_desc}，括號數字未必代表相同標準交割乘數或可能屬調整合約）；已阻止套入標準價差，請逐腿向券商核實合約規格。"
+        )
     if missing_legs_detected:
-        incomplete_warning = (
-            f"偵測到多腿組合文字（預期至少 {expected_legs} 條腿），但只成功解析出 {len(parsed_legs)} 條完整腿；"
-            "已阻止套入單腿，請補齊缺漏腿文字或手動於核對畫面逐腿核實。"
+        warnings_out.append(
+            f"偵測到多腿組合文字（預期至少 {expected_legs} 條腿），但只成功解析出 {len(parsed_legs)} 條完整腿；已阻止套入單腿，請補齊缺漏腿文字或手動逐腿核實。"
         )
     elif any_leg_incomplete or not parsed_legs:
-        incomplete_warning = "部分合約腿缺少到期日、行使價或買賣方向，已阻止直接套入，請先核對補齊。"
+        warnings_out.append("部分合約腿缺少到期日、行使價或買賣方向，已阻止直接套入，請先核對補齊。")
+
+    incomplete_warning = " ".join(warnings_out) if warnings_out else None
 
     net_type = None
     if re.search(r"\bCREDIT\b|淨收|收錢", text, re.IGNORECASE):
@@ -1387,7 +1508,7 @@ def api_ocr_parse_text(req: OcrTextParseReq):
     qty_m = re.search(r"(?:QTY|QUANTITY|數量|張數)[:：\s]*([+-]?\d+)", text, re.IGNORECASE)
     quantity = str(abs(int(qty_m.group(1)))) if qty_m else None
 
-    # Issue 03: ONLY parse explicit executed fill / average price — NEVER treat Bid, Ask, Last, or Limit/Order price as fill!
+    # ONLY parse explicit executed fill / average price — NEVER treat Bid, Ask, Last, or Limit/Order price as fill!
     avg_m = re.search(r"\b(?:AVG|AVERAGE|FILL|EXECUTED|均價|成交價)(?:\s*PRICE)?[:：\s]*\$?(\d+(?:\.\d{1,4})?)", text, re.IGNORECASE)
     avg_price = avg_m.group(1) if avg_m else None
 
@@ -1396,7 +1517,10 @@ def api_ocr_parse_text(req: OcrTextParseReq):
     last_m = re.search(r"\b(?:LAST|現價|最新價)[:：\s]*\$?(\d+(?:\.\d{1,4})?)", text, re.IGNORECASE)
     mult_m = re.search(r"(?:MULT|MULTIPLIER|乘數)[:：\s]*(\d+)", text, re.IGNORECASE)
     first_leg = parsed_legs[0] if parsed_legs else {}
-    mult_out = mult_m.group(1) if mult_m else (first_leg.get("multiplier") if re.search(r"\(\d+\)", text) else None)
+    if multiplier_conflict:
+        mult_out = None
+    else:
+        mult_out = mult_m.group(1) if mult_m else (first_leg.get("multiplier") if re.search(r"\(\d+\)", text) else None)
 
     after_hours = req.is_after_hours if req.is_after_hours is not None else (not is_ny_regular_market_hours())
     return {
@@ -1408,6 +1532,8 @@ def api_ocr_parse_text(req: OcrTextParseReq):
         "expected_leg_count": expected_legs,
         "complete_combo": complete_combo,
         "can_apply": can_apply,
+        "multiplier_conflict": multiplier_conflict,
+        "date_error": "; ".join(date_errors) if date_errors else None,
         "incomplete_warning": incomplete_warning,
         "legs": parsed_legs,
         "fields": {
@@ -1424,7 +1550,7 @@ def api_ocr_parse_text(req: OcrTextParseReq):
             "net_type": net_type,
             "multiplier": mult_out,
         },
-        "privacy_note": "所有解析均於本機完成，絕不會將截圖、帳號或財務資料傳送至第三方服務；無法確認的欄位已留空，且絕不將 Bid/Ask/Last 或委託價當作成交價。",
+        "privacy_note": "所有解析均於本機完成，絕不會將截圖、帳號或財務資料傳送至第三方服務；無法確認、有日期歧義或乘數衝突之項目均已留空或阻止套入。",
     }
 
 

@@ -416,6 +416,11 @@ def open_trade(
         raise ValueError(
             f"禁止入帳：{sym} 屬歐式現金結算指數期權，不可建立實物正股交收之 Covered Call／持股策略，請改用股票或 ETF 標的。"
         )
+    opt_mults = {d(l.get("multiplier", multiplier), Decimal("100")) for l in legs if l.get("asset_class", "OPTION") == "OPTION"}
+    if len(opt_mults) > 1:
+        raise ValueError(
+            f"禁止入帳：各期權腿合約乘數不一致（{', '.join(str(m) for m in sorted(opt_mults))}），不可當作標準單一乘數價差入帳，請分開核實合約規格。"
+        )
     strat_code = strategy_code_override or recognized["strategy_code"]
     strat_name = STRATEGY_BY_ID.get(strat_code, {}).get("name_zh", recognized["strategy_name"])
     settlement_style = recognized.get("settlement_style") or infer_settlement_style(sym)

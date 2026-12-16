@@ -3,15 +3,15 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <title>Lawrence 期權策略工作台 V2.3.1</title>
+  <title>Lawrence 期權策略工作台 V2.3.2</title>
   <link rel="manifest" href="/static/manifest.webmanifest" />
-  <link rel="stylesheet" href="/static/styles.css" />
+  <link rel="stylesheet" href="/static/styles.css?v=2.3.2" />
 </head>
 <body class="simple-mode">
   <div class="app-shell">
     <!-- Top Safety & Mode Ribbon -->
     <div class="safety-ribbon">
-      <span>🛡️ <strong>Options Workbench V2.3.1</strong>｜僅供個人記錄、研究與模擬，絕不自動落真倉、不連券商下單｜多用戶獨立空間隔離</span>
+      <span>🛡️ <strong>Options Workbench <span class="js-app-version">V2.3.2</span></strong>｜僅供個人記錄、研究與模擬，絕不自動落真倉、不連券商下單｜多用戶獨立空間隔離</span>
       <div class="ribbon-toggles">
         <button id="btnToggleSimple" class="pill-btn active" type="button">簡易模式：開</button>
         <button id="btnToggleTeach" class="pill-btn active" type="button">教學提示：開</button>
@@ -22,7 +22,7 @@
     <header class="top-header">
       <div class="brand-row">
         <div>
-          <h1 class="brand-title">Lawrence 期權策略工作台 <span class="badge-v2">V2.3.1</span></h1>
+          <h1 class="brand-title">Lawrence 期權策略工作台 <span class="badge-v2 js-app-version">V2.3.2</span></h1>
           <div id="clockBar" class="clock-bar">載入時區時間（紐約 ET / Las Vegas PT）…</div>
         </div>
         <div class="header-actions">
@@ -191,7 +191,7 @@
 
     <!-- TAB 2: PRE-TRADE SAFETY CHECK, SIMULATOR & TAKE-PROFIT CALCULATOR -->
     <main id="tab-ordercheck" class="tab-panel">
-      <div class="sim-banner">🧪 <strong>落單前安全核對 &amp; 止賺計算機（V2.2）</strong>｜嚴格分開「組合模擬股數」與「戶口已核實總股數」（絕不相加）、遵守 XSP 現金結算規格，任何輸入改動即刻清除舊結果重新計算。</div>
+      <div class="sim-banner">🧪 <strong>落單前安全核對 &amp; 止賺計算機（<span class="js-app-version">V2.3.2</span>）</strong>｜嚴格分開「組合模擬股數」與「戶口已核實總股數」（絕不相加）、遵守 XSP 現金結算規格，任何輸入改動即刻清除舊結果重新計算。</div>
       <div class="split-layout">
         <!-- Left: Input Card -->
         <section class="card">
@@ -471,24 +471,32 @@
                   <span id="ssQuoteBadge" class="tag tag-warn"></span>
                 </div>
                 <div id="ocrIncompleteAlert" class="alert-item danger hidden" style="margin:8px 0;"></div>
+                <div id="ocrQtyModeBox" class="alert-item hidden" style="margin:8px 0;font-size:12.5px;"></div>
                 <div id="ocrLegsPreview" class="closing-legs-list" style="margin:8px 0;"></div>
                 <div class="form-grid compact-grid">
-                  <label><span>Symbol</span><input id="ocrSym" type="text" placeholder="未識別（請填）" /></label>
-                  <label><span>Expiration</span><input id="ocrExp" type="date" /></label>
-                  <label><span>Strike（首腿）</span><input id="ocrStrike" type="number" step="0.5" placeholder="未識別" /></label>
-                  <label><span>Call / Put（首腿）</span>
+                  <label><span>Symbol（同步全組合標的）</span><input id="ocrSym" type="text" placeholder="未識別（請填）" /></label>
+                  <label><span>Expiration（同到期組合同步全腿；跨期改首腿）</span><input id="ocrExp" type="date" /></label>
+                  <label><span>Strike（首腿，即時同步預覽）</span><input id="ocrStrike" type="number" step="0.5" placeholder="未識別" /></label>
+                  <label><span>Call / Put（首腿，即時同步預覽）</span>
                     <select id="ocrRight"><option value="">— 未識別 —</option><option value="PUT">PUT</option><option value="CALL">CALL</option></select>
                   </label>
-                  <label><span>Buy / Sell（首腿）</span>
+                  <label><span>Buy / Sell（首腿，即時同步預覽）</span>
                     <select id="ocrSide"><option value="">— 未識別 —</option><option value="SELL">SELL / SHORT</option><option value="BUY">BUY / LONG</option></select>
                   </label>
-                  <label><span>Quantity</span><input id="ocrQty" type="number" step="1" placeholder="未識別" /></label>
+                  <label><span>Quantity（整單組數 Sets）</span><input id="ocrQty" type="number" step="1" placeholder="原文省略（請核對）" /></label>
                   <label><span>實際成交均價 Average Price（$｜絕不代入 Bid/Ask/Last）</span><input id="ocrAvg" type="number" step="0.01" placeholder="未填成交價" /></label>
-                  <label><span>Bid / Ask / Last（僅供核對）</span><input id="ocrBidAsk" type="text" placeholder="未識別" readonly /></label>
+                  <label><span>Bid / Ask / Last（唯讀，僅供核對）</span><input id="ocrBidAsk" type="text" placeholder="未識別" readonly /></label>
                   <label><span>Net Credit / Debit</span>
                     <select id="ocrNetType"><option value="">— 未識別 —</option><option value="CREDIT">CREDIT</option><option value="DEBIT">DEBIT</option></select>
                   </label>
-                  <label><span>Multiplier</span><input id="ocrMult" type="number" step="1" placeholder="未識別" /></label>
+                  <label><span>Multiplier（須與原文規格一致，衝突即停算）</span><input id="ocrMult" type="number" step="1" placeholder="未識別" /></label>
+                </div>
+                <div id="ocrEditDiffAlert" class="alert-item warn hidden" style="margin:8px 0;"></div>
+                <div id="ocrConfirmBox" class="hidden" style="margin:8px 0;">
+                  <label class="checkbox-row">
+                    <input id="ocrConfirmManualEdits" type="checkbox" />
+                    <span id="ocrConfirmLabel">我已核對上述修改與原文差異／組數口徑，確認按核對後數值套入模擬器（再修改任何欄位將自動撤銷確認）</span>
+                  </label>
                 </div>
                 <div class="btn-row">
                   <button id="btnApplyOcrToCheck" class="btn btn-primary" type="button">核對無誤，套入完整組合至模擬器</button>
@@ -746,6 +754,6 @@
     </div>
   </div>
 
-  <script type="module" src="/static/js/app.js"></script>
+  <script type="module" src="/static/js/app.js?v=2.3.2"></script>
 </body>
 </html>

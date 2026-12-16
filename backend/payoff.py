@@ -285,6 +285,15 @@ def compute_payoff(
             f"已阻止計算：各期權腿合約乘數不一致（{mult_list}），可能涉及非標準或調整合約（括號數字未必代表相同交割規格）；不可套用標準價差公式、固定上限或綠燈，請逐腿向券商核實合約規格。",
         )
 
+    # V2.3.2 Issue 2: Cross-symbol legs MUST hard-stop single-underlying spread formulas & GREEN light!
+    all_symbols = {str(l.get("symbol") or "").upper().strip() for l in legs if str(l.get("symbol") or "").strip()}
+    if len(all_symbols) > 1:
+        sym_list = " / ".join(sorted(all_symbols))
+        return _blocked_payoff_response(
+            recognized,
+            f"已阻止計算：偵測到跨標的合約腿（{sym_list}），不可合併為單一標的標準價差或計算單一標的固定風險上限，請核對每條腿的標的代號。",
+        )
+
     # 2. Expiry & 0DTE checks using America/New_York trading date
     today_ny = evaluation_date_ny or current_ny_date()
     expiry_alerts: List[str] = []
@@ -1091,6 +1100,11 @@ def compute_take_profit(
                         "profit_pct_denominator": None,
                         "profit_pct_denominator_label": None,
                         "remaining_max_gross_profit": None,
+                        "remaining_max_gross_profit_label": (
+                            f"未計算（未填單獨賣 Call 實收；若現價 ${q2(cur_d)} 跌至 $0，最多可再節省買回成本 ${q2(cur_d * N)}，不等於總盈利）"
+                            if (cur_d is not None and not close_price_invalid)
+                            else "未計算（未填單獨賣 Call 實收權利金，無法推算尚餘期權毛利）"
+                        ),
                         "max_potential_loss": None,
                         "stock_combo_simulated_max_loss": str(q2(max_potential_loss)) if max_potential_loss is not None else None,
                         "stock_combo_loss_note": (
@@ -1200,6 +1214,7 @@ def compute_take_profit(
                     "profit_pct_denominator": str(q2(max_gross)),
                     "profit_pct_denominator_label": f"以單獨賣出 Short Call 毛收入 ${q2(max_gross)} 為分母",
                     "remaining_max_gross_profit": str(q2(rem_max)),
+                    "remaining_max_gross_profit_label": f"${q2(rem_max)}",
                     "max_potential_loss": None,
                     "stock_combo_simulated_max_loss": str(q2(max_potential_loss)) if max_potential_loss is not None else None,
                     "stock_combo_loss_note": (
@@ -1268,6 +1283,7 @@ def compute_take_profit(
                     "profit_pct_denominator": None,
                     "profit_pct_denominator_label": "領口兩腿平倉方向可翻轉，請直接核對兩腿實收實付金額",
                     "remaining_max_gross_profit": None,
+                    "remaining_max_gross_profit_label": "未計算（領口全平兩腿淨價方向可翻轉，未建單向上限模型）",
                     "max_potential_loss": None,
                     "stock_combo_simulated_max_loss": str(q2(max_potential_loss)) if max_potential_loss is not None else None,
                     "stock_combo_loss_note": (
@@ -1313,6 +1329,7 @@ def compute_take_profit(
                 "profit_pct_denominator": None,
                 "profit_pct_denominator_label": None,
                 "remaining_max_gross_profit": None,
+                "remaining_max_gross_profit_label": "未計算（領口全平兩腿淨價方向可翻轉，未建單向上限模型）",
                 "max_potential_loss": None,
                 "stock_combo_simulated_max_loss": str(q2(max_potential_loss)) if max_potential_loss is not None else None,
                 "stock_combo_loss_note": (
@@ -1361,6 +1378,18 @@ def compute_take_profit(
                 close_price_invalid = True
                 close_price_warning = f"目前平倉市價（${q2(cur_d)}）超出標準價差／合約上限闊度（${q2(width)}），已暫停用作達標／浮盈判斷依據，請核對是否殘留舊報價或填錯單位！"
 
+        is_genuinely_unbounded_long = (
+            nt == "DEBIT"
+            and len(stk_legs) == 0
+            and any(l.get("right") == "CALL" and l.get("side") == "BUY" for l in opt_legs)
+            and not any(l.get("right") == "CALL" and l.get("side") == "SELL" for l in opt_legs)
+        )
+        unbounded_or_uncomputed_label = (
+            "理論無上限（買方看升上行無固定上限）"
+            if is_genuinely_unbounded_long
+            else "未計算（無固定同到期單向毛利上限）"
+        )
+
         if cur_d is None or close_price_invalid:
             return {
                 "option_only_scope": option_only_scope,
@@ -1378,6 +1407,7 @@ def compute_take_profit(
                 "profit_pct_denominator": str(q2(denom)) if denom is not None else None,
                 "profit_pct_denominator_label": denom_label,
                 "remaining_max_gross_profit": str(q2(max_gross_opt)) if max_gross_opt is not None else None,
+                "remaining_max_gross_profit_label": f"${q2(max_gross_opt)}" if max_gross_opt is not None else unbounded_or_uncomputed_label,
                 "max_potential_loss": opt_max_pot_loss,
                 "stock_combo_simulated_max_loss": stock_combo_sim_loss,
                 "stock_combo_loss_note": (
@@ -1414,6 +1444,7 @@ def compute_take_profit(
             "profit_pct_denominator": str(q2(denom)) if denom is not None else None,
             "profit_pct_denominator_label": denom_label,
             "remaining_max_gross_profit": str(q2(rem_max)) if rem_max is not None else None,
+            "remaining_max_gross_profit_label": f"${q2(rem_max)}" if rem_max is not None else unbounded_or_uncomputed_label,
             "max_potential_loss": opt_max_pot_loss,
             "stock_combo_simulated_max_loss": stock_combo_sim_loss,
             "stock_combo_loss_note": (

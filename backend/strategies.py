@@ -1043,11 +1043,24 @@ def recognize_strategy(
                     )
                 if intended_strategy == "MC_FULL_MEAL":
                     rem_after_call = max(ZERO, sim_combo_stock_shares - short_call_shares_needed)
+                    if unpledged_verified_shares is not None:
+                        actual_rem = max(ZERO, unpledged_verified_shares - short_call_shares_needed)
+                        rem_desc = f"模擬餘 {int(rem_after_call)} 股，按已核實可交股數餘 {int(actual_rem)} 股"
+                    else:
+                        actual_rem = None
+                        rem_desc = f"模擬餘 {int(rem_after_call)} 股，按已核實可交股數餘未知（尚未核實戶口持股）"
                     warnings.append(
-                        f"麥記全餐（持股備兌 Call＋可選 Put）：共 {int(sim_combo_stock_shares)} 股，其中 {int(short_call_shares_needed)} 股覆蓋 Short Call；若 Call 被指派將剩餘 {int(rem_after_call)} 股（仍須留意美式期權提前指派風險）。"
+                        f"麥記全餐（持股備兌 Call＋可選 Put）：組合模擬 {int(sim_combo_stock_shares)} 股，其中 {int(short_call_shares_needed)} 股覆蓋 Short Call；若 Call 被指派將{rem_desc}（仍須留意美式期權提前指派風險）。"
                     )
-                    if reserve_shares_floor is not None and rem_after_call < reserve_shares_floor:
-                        warnings.append(f"保留股數警示：若 Call 被指派將剩 {int(rem_after_call)} 股，低於你設定的保留股數底線（{int(reserve_shares_floor)} 股）！")
+                    if reserve_shares_floor is not None:
+                        if actual_rem is not None and actual_rem < reserve_shares_floor:
+                            warnings.append(
+                                f"保留股數警示：若 Call 被指派，{rem_desc}，低於你設定的保留股數底線（{int(reserve_shares_floor)} 股）！"
+                            )
+                        elif rem_after_call < reserve_shares_floor:
+                            warnings.append(
+                                f"保留股數警示：若 Call 被指派，{rem_desc}，低於你設定的保留股數底線（{int(reserve_shares_floor)} 股）！"
+                            )
                     return _result("MC_FULL_MEAL", "麥記全餐（持股備兌 Call＋可選現金擔保 Put）", "McMeal Strategy", "CREDIT", True, unbounded=False)
                 if actual_coverage_status == "COVERED":
                     warnings.append("戶口已核實正股足夠覆蓋賣出 Call，但到期或除息前升穿行使價仍可能被指派交貨，令持股數量減少。")
@@ -1063,15 +1076,24 @@ def recognize_strategy(
             # MC_FULL_MEAL with optional Short Put: Stock + Short Call + Short Put (A11!)
             if len(short_p) == 1 and len(short_c) == 1:
                 rem_after_call = max(ZERO, sim_combo_stock_shares - short_call_shares_needed)
+                if unpledged_verified_shares is not None:
+                    actual_rem = max(ZERO, unpledged_verified_shares - short_call_shares_needed)
+                    rem_desc = f"模擬餘 {int(rem_after_call)} 股，按已核實可交股數餘 {int(actual_rem)} 股"
+                else:
+                    actual_rem = None
+                    rem_desc = f"模擬餘 {int(rem_after_call)} 股，按已核實可交股數餘未知（尚未核實戶口持股）"
                 if cash_shortfall is not None and cash_shortfall > ZERO:
                     warnings.append(
                         f"麥記全餐 Short Put 現金不足：接貨需 ${q2(short_put_assignment_cash)}，已核實可用現金 ${q2(verified_cash)}，尚缺 ${q2(cash_shortfall)}！不可標示現金充足。"
                     )
                 elif verified_cash is None:
                     warnings.append(f"麥記全餐 Short Put 現金未確認：接貨需 ${q2(short_put_assignment_cash)}，請核實戶口可用現金。")
-                if reserve_shares_floor is not None and rem_after_call < reserve_shares_floor:
-                    warnings.append(f"保留股數警示：若 Call 被指派將剩 {int(rem_after_call)} 股，低於保留底線 {int(reserve_shares_floor)} 股！")
-                warnings.append("不可用未來 Put 可能接到的股份覆蓋今日 Short Call；提前指派風險須獨立留意。")
+                if reserve_shares_floor is not None:
+                    if actual_rem is not None and actual_rem < reserve_shares_floor:
+                        warnings.append(f"保留股數警示：若 Call 被指派，{rem_desc}，低於保留底線 {int(reserve_shares_floor)} 股！")
+                    elif rem_after_call < reserve_shares_floor:
+                        warnings.append(f"保留股數警示：若 Call 被指派，{rem_desc}，低於保留底線 {int(reserve_shares_floor)} 股！")
+                warnings.append(f"若 Call 被指派將{rem_desc}；不可用未來 Put 可能接到的股份覆蓋今日 Short Call；提前指派風險須獨立留意。")
                 return _result(
                     "MC_FULL_MEAL",
                     "麥記全餐（持股備兌 Call＋現金擔保 Put）",

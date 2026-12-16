@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextvars
 import datetime
 import json
+import math
 import os
 import re
 import secrets
@@ -80,12 +81,12 @@ from .strategies import (
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 FRONTEND_DIR = PROJECT_ROOT / "frontend"
-APP_VERSION = "2.3.1"
+APP_VERSION = "2.3.2"
 WORKSPACE_COOKIE = "wb_workspace_id"
 CURRENT_WORKSPACE_ID: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("CURRENT_WORKSPACE_ID", default=None)
 
 app = FastAPI(
-    title="Lawrence 期權策略工作台 V2.3.1",
+    title="Lawrence 期權策略工作台 V2.3.2",
     version=APP_VERSION,
 )
 
@@ -390,7 +391,7 @@ def health():
     return {
         "status": "ok",
         "version": APP_VERSION,
-        "app": "Lawrence 期權策略工作台 V2.3.1",
+        "app": "Lawrence 期權策略工作台 V2.3.2",
         "times": format_dual_times(now),
         "today_ny": today_ny,
         "default_expiry_ny": default_future_expiry_ny(32, today_ny),
@@ -965,6 +966,21 @@ def _validate_order_check_req(req: OrderCheckReq) -> List[Dict[str, Any]]:
         errors.append({"field": "legs", "leg_index": None, "message": "最少需要 1 條合約腿，請新增合約腿。"})
         return errors
 
+    # V2.3.2 Issue 2: Hard-block cross-symbol legs (NEVER merge NVDA + QQQ into single-symbol spread!)
+    unique_leg_syms = sorted({str(l.get("symbol") or "").upper().strip() for l in req.legs if str(l.get("symbol") or "").strip()})
+    if len(unique_leg_syms) > 1:
+        errors.append({
+            "field": "symbol",
+            "leg_index": None,
+            "message": f"跨標的衝突：偵測到多個不同標的（{' / '.join(unique_leg_syms)}），禁止合併為單一標的標準價差或輸出單一標的固定風險上限！",
+        })
+    elif len(unique_leg_syms) == 1 and req_sym and req_sym.upper() != unique_leg_syms[0]:
+        errors.append({
+            "field": "symbol",
+            "leg_index": None,
+            "message": f"標的代號衝突：主標的（{req_sym.upper()}）與合約腿標的（{unique_leg_syms[0]}）不一致，請先核對統一。",
+        })
+
     for idx, leg in enumerate(req.legs):
         leg_no = idx + 1
         ac = str(leg.get("asset_class") or "OPTION").upper()
@@ -989,6 +1005,18 @@ def _validate_order_check_req(req: OrderCheckReq) -> List[Dict[str, Any]]:
             exp = str(leg.get("expiry") or "").strip()
             if not exp or not _ISO_DATE_RE.match(exp):
                 errors.append({"field": "expiry", "leg_index": idx, "message": f"第 {leg_no} 腿：到期日不可留空（請填有效日期 YYYY-MM-DD）。"})
+            # V2.3.2 Issue 3: NEVER allow two multipliers on one page (global req.multiplier != leg.multiplier)!
+            leg_mult_raw = leg.get("multiplier")
+            if leg_mult_raw is not None and str(leg_mult_raw).strip() != "":
+                leg_mult_d = _try_decimal(leg_mult_raw)
+                if leg_mult_d is None or leg_mult_d <= ZERO:
+                    errors.append({"field": "multiplier", "leg_index": idx, "message": f"第 {leg_no} 腿：合約乘數無效（須大於 0）。"})
+                elif mult_d is not None and leg_mult_d != mult_d:
+                    errors.append({
+                        "field": "multiplier",
+                        "leg_index": idx,
+                        "message": f"合約乘數衝突：整單乘數（{mult_d}）與第 {leg_no} 腿規格乘數（{leg_mult_d}）不一致！未核實交割規格前已停止計算，不可在同一頁使用兩個乘數。",
+                    })
         else:
             k_d = _try_decimal(leg.get("strike", leg.get("cost_basis")))
             if k_d is None or k_d <= ZERO:
@@ -1341,11 +1369,13 @@ def _parse_ocr_date(segment: str) -> Optional[str]:
 
 @app.post("/api/ocr/parse-text")
 def api_ocr_parse_text(req: OcrTextParseReq):
-    """Local-only IBKR / Futu screenshot text parser (V2.3.1 Issues B & D).
+    """Local-only IBKR / Futu screenshot text parser (V2.3.2 Issues 1, 2 & 3).
     - Normalizes straight & curly apostrophes (Dec31’26 / Dec31'26 -> 2026-12-31).
-    - Rejects impossible or ambiguous dates; preserves per-leg expiries on valid multi-expiry combos.
-    - Parses all option legs line-by-line into `legs[]` and checks per-leg multipliers / spec tokens.
-    - Blocks apply on missing legs, date errors, or mixed/non-standard multipliers (e.g. (100) vs (50)).
+    - Parses explicit per-leg symbols and blocks cross-symbol combos (e.g. NVDA + QQQ).
+    - Cross-checks header strikes, header expiry, and header strategy against every leg line with 1-based line numbers.
+    - Distinguishes raw per-leg count, per-set ratio, and sets (`quantity_model`), preventing double-multiplication
+      and preserving legitimate 2:1 ratios while flagging omitted/conflicting/ambiguous quantities.
+    - Blocks apply on missing legs, date errors, mixed/non-standard multipliers, cross-symbol or header-vs-leg conflicts.
     - NEVER treats Bid, Ask, Last, or order/limit price as executed fill price (`average_price`).
     """
     raw_original = (req.raw_text or "").strip()
@@ -1355,68 +1385,158 @@ def api_ocr_parse_text(req: OcrTextParseReq):
     text = _normalize_ocr_text(raw_original)
     redacted = re.sub(r"\b[UD]\d{6,10}\b", "[已遮罩帳號]", text)
     upper = text.upper()
-    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    numbered_lines = [
+        (idx, _normalize_ocr_text(ln).strip())
+        for idx, ln in enumerate(raw_original.splitlines(), start=1)
+        if ln.strip()
+    ]
 
     stop_words = {
-        "BUY", "SELL", "BTO", "STO", "BTC", "STC", "LONG", "SHORT", "PUT", "CALL",
-        "BID", "ASK", "LAST", "AVG", "FILL", "NET", "CREDIT", "DEBIT", "QTY", "BULL", "BEAR",
-        "IRON", "CONDOR", "SPREAD", "ACCOUNT", "LIMIT", "ORDER", "MULT", "DIAGONAL", "CALENDAR",
+        "BUY", "SELL", "BTO", "STO", "BTC", "STC", "LONG", "SHORT", "PUT", "CALL", "P", "C",
+        "BID", "ASK", "LAST", "AVG", "FILL", "NET", "CREDIT", "DEBIT", "QTY", "QUANTITY",
+        "BULL", "BEAR", "IRON", "CONDOR", "BUTTERFLY", "SPREAD", "VERTICAL", "ACCOUNT",
+        "LIMIT", "ORDER", "MULT", "MULTIPLIER", "DIAGONAL", "CALENDAR", "STRADDLE", "STRANGLE",
+        "COLLAR", "PRICE", "AVERAGE", "EXECUTED", "SHARES", "STOCK", "OPTION", "COMBO",
         *_OCR_MON_MAP.keys(),
     }
-    symbol = None
-    sym_m = re.search(
+
+    sym_pattern = re.compile(
         r"\b([A-Z]{1,5})\s+(?:20\d{2}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}/\d{1,2}/\d{2,4}|\d{1,2}\s*(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)|(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)\s*\d{1,2}|DIAGONAL|CALENDAR|BULL|BEAR|IRON|STRADDLE|STRANGLE|COLLAR)",
-        upper,
     )
-    if sym_m and sym_m.group(1) not in stop_words:
-        symbol = sym_m.group(1)
-
-    global_date_res = _parse_ocr_date_detailed(text)
-    global_exp = global_date_res["date"]
-    date_errors: List[str] = []
-    if global_date_res["error"]:
-        date_errors.append(global_date_res["error"])
-
-    # Parse all option legs line-by-line (preserving each leg's own expiry & multiplier!)
-    parsed_legs: List[Dict[str, Any]] = []
     leg_line_re = re.compile(
-        r"\b(SELL|BUY|STO|BTO|SHORT|LONG)\b\s*(?:(\d+)\s+)?.*?\b(\d{1,5}(?:\.\d{1,2})?)\s*(PUT|CALL|P|C)\b(?:\s*\((\d+)\))?",
+        r"\b(SELL|BUY|STO|BTO|SHORT|LONG)\b\s*(?:(\d+)\s+)?(?P<rest>.*?)\b(\d{1,5}(?:\.\d{1,2})?)\s*(PUT|CALL|P|C)\b(?:\s*\((\d+)\))?",
         re.IGNORECASE,
     )
-    for ln in lines:
-        # Skip header summary lines containing slash-separated strikes (e.g. "155/145"), NOT slash dates!
-        if re.search(r"\b\d+(?:\.\d+)?/\d+(?:\.\d+)?\b", ln) and not re.search(r"\b\d{1,2}/\d{1,2}/\d{2,4}\b", ln):
-            continue
-        m_leg = leg_line_re.search(ln)
+
+    def _is_slash_strike_header(ln: str) -> bool:
+        return bool(
+            re.search(r"(?<!/)\b\d+(?:\.\d+)?/\d+(?:\.\d+)?(?:/\d+(?:\.\d+)?/\d+(?:\.\d+)?)?\b(?!/)", ln)
+            and not re.search(r"\b\d{1,2}/\d{1,2}/\d{2,4}\b", ln)
+        )
+
+    def _extract_explicit_leg_symbol(ln: str, m_leg: re.Match) -> Optional[str]:
+        # 1) Token immediately after action [+ qty], e.g. "Buy 1 QQQ Dec31'26 145 Put"
+        rest = (m_leg.group("rest") or "").strip()
+        if rest:
+            first_tok = rest.split()[0]
+            if re.fullmatch(r"[A-Za-z]{1,5}", first_tok) and first_tok.upper() not in stop_words:
+                return first_tok.upper()
+        # 2) Token immediately before action on the same line, e.g. "QQQ Buy 1 Dec31'26 145 Put"
+        prefix = ln[: m_leg.start()].strip()
+        if prefix:
+            last_tok = prefix.split()[-1]
+            if re.fullmatch(r"[A-Za-z]{1,5}", last_tok) and last_tok.upper() not in stop_words:
+                return last_tok.upper()
+        return None
+
+    # First pass: distinguish header/meta lines vs leg lines, capturing 1-based line numbers
+    header_symbol: Optional[str] = None
+    header_symbol_line: Optional[int] = None
+    header_date: Optional[str] = None
+    header_date_line: Optional[int] = None
+    header_strikes: Optional[List[str]] = None
+    header_strikes_line: Optional[int] = None
+    header_strategy: Optional[str] = None
+    header_strategy_label: Optional[str] = None
+    header_strategy_line: Optional[int] = None
+
+    date_errors: List[str] = []
+    parsed_legs: List[Dict[str, Any]] = []
+    header_lines: List[tuple[int, str]] = []
+
+    strat_patterns = [
+        ("BULL_PUT", "Bull Put", re.compile(r"\bBULL\s*PUT\b", re.IGNORECASE)),
+        ("BEAR_PUT", "Bear Put", re.compile(r"\bBEAR\s*PUT\b", re.IGNORECASE)),
+        ("BULL_CALL", "Bull Call", re.compile(r"\bBULL\s*CALL\b", re.IGNORECASE)),
+        ("BEAR_CALL", "Bear Call", re.compile(r"\bBEAR\s*CALL\b", re.IGNORECASE)),
+        ("IRON_CONDOR", "Iron Condor", re.compile(r"\bIRON\s*CONDOR\b", re.IGNORECASE)),
+        ("IRON_BUTTERFLY", "Iron Butterfly", re.compile(r"\bIRON\s*BUTTERFLY\b", re.IGNORECASE)),
+        ("DIAGONAL", "Diagonal", re.compile(r"\bDIAGONAL\b", re.IGNORECASE)),
+        ("CALENDAR", "Calendar", re.compile(r"\bCALENDAR\b", re.IGNORECASE)),
+    ]
+
+    for ln_no, ln in numbered_lines:
+        is_slash_hdr = _is_slash_strike_header(ln)
+        m_leg = None if is_slash_hdr else leg_line_re.search(ln)
         if m_leg:
-            raw_side, raw_qty, raw_strike, raw_right, raw_mult = m_leg.groups()
+            raw_side = m_leg.group(1)
+            raw_qty = m_leg.group(2)
+            raw_strike = m_leg.group(4)
+            raw_right = m_leg.group(5)
+            raw_mult = m_leg.group(6)
             s_u = raw_side.upper()
             side_val = "SELL" if s_u in ("SELL", "STO", "SHORT") else "BUY"
             right_val = "PUT" if raw_right.upper() in ("PUT", "P") else "CALL"
             ld = _parse_ocr_date_detailed(ln)
             if ld["error"] and ld["error"] not in date_errors:
                 date_errors.append(ld["error"])
-            leg_exp = ld["date"] or (None if ld["error"] else global_exp)
             mult_val = raw_mult or None
             if not mult_val:
                 mm = re.search(r"(?:MULT|MULTIPLIER|乘數)[:：\s]*(\d+)", ln, re.IGNORECASE)
                 if mm:
                     mult_val = mm.group(1)
+            exp_sym = _extract_explicit_leg_symbol(ln, m_leg)
+            raw_q_int = abs(int(raw_qty)) if raw_qty else 1
             parsed_legs.append({
                 "asset_class": "OPTION",
-                "symbol": symbol,
-                "expiry": leg_exp,
+                "line_number": ln_no,
+                "explicit_symbol": exp_sym,
+                "symbol": exp_sym,
+                "explicit_expiry": ld["date"],
+                "expiry": ld["date"],
+                "date_parse_error": ld["error"],
                 "strike": raw_strike,
                 "right": right_val,
                 "side": side_val,
-                "ratio": str(abs(int(raw_qty))) if raw_qty else "1",
+                "raw_leg_qty": raw_q_int,
+                "raw_qty_explicit": bool(raw_qty),
+                "per_set_ratio": str(raw_q_int),
+                "ratio": str(raw_q_int),
+                "total_contracts": raw_q_int,
                 "multiplier": mult_val or "100",
                 "raw_spec_token": f"({raw_mult})" if raw_mult else None,
                 "raw_line": ln,
             })
+        else:
+            header_lines.append((ln_no, ln))
+            ln_u = ln.upper()
+            if header_symbol is None:
+                sm = sym_pattern.search(ln_u)
+                if sm and sm.group(1) not in stop_words:
+                    header_symbol = sm.group(1)
+                    header_symbol_line = ln_no
+            if header_strikes is None and is_slash_hdr:
+                ss_m = re.search(r"(?<!/)\b(\d+(?:\.\d+)?(?:/\d+(?:\.\d+)?){1,3})\b(?!/)", ln)
+                if ss_m and not re.search(r"\b\d{1,2}/\d{1,2}/\d{2,4}\b", ss_m.group(1)):
+                    header_strikes = ss_m.group(1).split("/")
+                    header_strikes_line = ln_no
+            if header_strategy is None:
+                for st_code, st_lbl, st_re in strat_patterns:
+                    if st_re.search(ln):
+                        header_strategy = st_code
+                        header_strategy_label = st_lbl
+                        header_strategy_line = ln_no
+                        break
+            if header_date is None:
+                hd = _parse_ocr_date_detailed(ln)
+                if hd["error"] and hd["error"] not in date_errors:
+                    date_errors.append(hd["error"])
+                if hd["date"]:
+                    header_date = hd["date"]
+                    header_date_line = ln_no
+
+    global_date_res = _parse_ocr_date_detailed(text)
+    global_exp = header_date or global_date_res["date"]
+    if global_date_res["error"] and global_date_res["error"] not in date_errors:
+        date_errors.append(global_date_res["error"])
 
     # Fallback for single-line IBKR/Futu summary where action comes AFTER strike
     if not parsed_legs:
+        if header_symbol is None:
+            sym_m = sym_pattern.search(upper)
+            if sym_m and sym_m.group(1) not in stop_words:
+                header_symbol = sym_m.group(1)
+                header_symbol_line = 1
         strike_m = re.search(r"\b(\d{1,5}(?:\.\d{1,2})?)\s*(PUT|CALL|P|C)\b", upper)
         side_fb = None
         if re.search(r"\b(SELL|STO|SHORT)\b|賣出|沽出", text, re.IGNORECASE):
@@ -1428,26 +1548,315 @@ def api_ocr_parse_text(req: OcrTextParseReq):
             mm_all = re.search(r"(?:MULT|MULTIPLIER|乘數)[:：\s]*(\d+)", text, re.IGNORECASE)
             parsed_legs.append({
                 "asset_class": "OPTION",
-                "symbol": symbol,
+                "line_number": 1,
+                "explicit_symbol": header_symbol,
+                "symbol": header_symbol,
+                "explicit_expiry": global_exp,
                 "expiry": global_exp,
+                "date_parse_error": None,
                 "strike": strike_m.group(1),
                 "right": r_fb,
                 "side": side_fb,
+                "raw_leg_qty": 1,
+                "raw_qty_explicit": False,
+                "per_set_ratio": "1",
                 "ratio": "1",
+                "total_contracts": 1,
                 "multiplier": mm_all.group(1) if mm_all else "100",
                 "raw_spec_token": None,
                 "raw_line": text,
             })
 
+    # Inherit expiry only when leg had no explicit date and no date parse error
+    for leg in parsed_legs:
+        if not leg.get("expiry") and not leg.get("date_parse_error"):
+            leg["expiry"] = global_exp
+
+    conflicts: List[Dict[str, Any]] = []
+
+    # ---- Issue 2A: Per-leg explicit symbol & Cross-Symbol conflict detection ----
+    explicit_sym_legs = [(l["line_number"], l["explicit_symbol"]) for l in parsed_legs if l.get("explicit_symbol")]
+    distinct_leg_syms = list(dict.fromkeys([s for _, s in explicit_sym_legs]))
+    cross_symbol_conflict = False
+    resolved_symbol: Optional[str] = None
+
+    if len(distinct_leg_syms) > 1:
+        cross_symbol_conflict = True
+        ln_a, sym_a = explicit_sym_legs[0]
+        ln_b, sym_b = next((ln, s) for ln, s in explicit_sym_legs if s != sym_a)
+        conflicts.append({
+            "type": "CROSS_SYMBOL",
+            "line_a": ln_a,
+            "value_a": sym_a,
+            "line_b": ln_b,
+            "value_b": sym_b,
+            "message": f"跨標的衝突：第 {ln_a} 行標的（{sym_a}）與第 {ln_b} 行標的（{sym_b}）不同，禁止合併為單一標的標準價差或計算單一標的固定風險上限，請核對或拆單處理。",
+        })
+        resolved_symbol = None
+    elif len(distinct_leg_syms) == 1:
+        only_leg_sym = distinct_leg_syms[0]
+        if header_symbol and header_symbol != only_leg_sym:
+            cross_symbol_conflict = True
+            ln_b = explicit_sym_legs[0][0]
+            conflicts.append({
+                "type": "HEADER_SYMBOL_CONFLICT",
+                "line_a": header_symbol_line or 1,
+                "value_a": header_symbol,
+                "line_b": ln_b,
+                "value_b": only_leg_sym,
+                "message": f"標題與逐腿標的衝突：第 {header_symbol_line or 1} 行標題標的（{header_symbol}）與第 {ln_b} 行逐腿標的（{only_leg_sym}）不一致，請人工核對更正。",
+            })
+            resolved_symbol = None
+        else:
+            resolved_symbol = only_leg_sym
+    else:
+        resolved_symbol = header_symbol
+
+    # Only inherit header symbol onto unlabelled legs when source is unique & non-conflicting
+    for leg in parsed_legs:
+        if leg.get("explicit_symbol"):
+            leg["symbol"] = leg["explicit_symbol"]
+        elif not cross_symbol_conflict and resolved_symbol:
+            leg["symbol"] = resolved_symbol
+        else:
+            leg["symbol"] = None
+
+    # ---- Issue 2B: Header-vs-Leg Strikes, Expiry, and Strategy Direction conflicts ----
+    # 1) Header slash strikes vs leg strikes
+    if header_strikes and len(parsed_legs) >= 2:
+        try:
+            h_dec = sorted([d(x) for x in header_strikes])
+            l_dec = sorted([d(l["strike"]) for l in parsed_legs if l.get("strike")])
+            if len(h_dec) == len(l_dec) and h_dec != l_dec:
+                h_str = "/".join(header_strikes)
+                l_str = "/".join(str(l["strike"]) for l in parsed_legs)
+                diff_legs = [l for l in parsed_legs if d(l["strike"]) not in h_dec]
+                line_b = diff_legs[0]["line_number"] if diff_legs else parsed_legs[-1]["line_number"]
+                diff_detail = "、".join(f"第 {l['line_number']} 行 {l['strike']}" for l in diff_legs) if diff_legs else l_str
+                conflicts.append({
+                    "type": "HEADER_STRIKE_CONFLICT",
+                    "line_a": header_strikes_line or 1,
+                    "value_a": h_str,
+                    "line_b": line_b,
+                    "value_b": l_str,
+                    "message": f"標題與逐腿行使價衝突：第 {header_strikes_line or 1} 行標題為 {h_str}，但逐腿明細為 {l_str}（差異：{diff_detail}）；請確認邊個數值正確並修正後再套入。",
+                })
+        except Exception:
+            pass
+
+    # 2) Header expiry vs leg expiries (preserve valid Diagonal / Calendar multi-expiry!)
+    is_explicit_multi_exp = header_strategy in ("DIAGONAL", "CALENDAR") or bool(re.search(r"\b(DIAGONAL|CALENDAR)\b", upper))
+    if header_date and not is_explicit_multi_exp:
+        mismatched_exp = [
+            (l["line_number"], l["explicit_expiry"])
+            for l in parsed_legs
+            if l.get("explicit_expiry") and l["explicit_expiry"] != header_date
+        ]
+        if mismatched_exp:
+            leg_lines_str = "、".join(f"第 {ln} 行" for ln, _ in mismatched_exp)
+            leg_dates_str = " / ".join(sorted({dt for _, dt in mismatched_exp}))
+            conflicts.append({
+                "type": "HEADER_EXPIRY_CONFLICT",
+                "line_a": header_date_line or 1,
+                "value_a": header_date,
+                "line_b": mismatched_exp[0][0],
+                "value_b": leg_dates_str,
+                "message": f"標題與逐腿到期日衝突：第 {header_date_line or 1} 行標題到期日為 {header_date}，但{leg_lines_str}到期日為 {leg_dates_str}；請核對正確到期日並更正。",
+            })
+
+    # 3) Header strategy name vs actual leg directions / rights / strikes
+    if header_strategy in ("BULL_PUT", "BEAR_PUT", "BULL_CALL", "BEAR_CALL") and len(parsed_legs) == 2:
+        l1, l2 = parsed_legs[0], parsed_legs[1]
+        k1, k2 = d(l1["strike"], ZERO), d(l2["strike"], ZERO)
+        s1, s2 = l1["side"], l2["side"]
+        r1, r2 = l1["right"], l2["right"]
+        hi_leg, lo_leg = (l1, l2) if k1 >= k2 else (l2, l1)
+        strat_ok = False
+        if k1 != k2:
+            if header_strategy == "BULL_PUT":
+                strat_ok = (r1 == "PUT" and r2 == "PUT" and hi_leg["side"] == "SELL" and lo_leg["side"] == "BUY")
+            elif header_strategy == "BEAR_PUT":
+                strat_ok = (r1 == "PUT" and r2 == "PUT" and hi_leg["side"] == "BUY" and lo_leg["side"] == "SELL")
+            elif header_strategy == "BULL_CALL":
+                strat_ok = (r1 == "CALL" and r2 == "CALL" and lo_leg["side"] == "BUY" and hi_leg["side"] == "SELL")
+            elif header_strategy == "BEAR_CALL":
+                strat_ok = (r1 == "CALL" and r2 == "CALL" and lo_leg["side"] == "SELL" and hi_leg["side"] == "BUY")
+        if not strat_ok:
+            leg_desc = "、".join(
+                f"第 {l['line_number']} 行 {l['side']} {l['strike']} {l['right']}" for l in parsed_legs
+            )
+            conflicts.append({
+                "type": "HEADER_STRATEGY_CONFLICT",
+                "line_a": header_strategy_line or 1,
+                "value_a": header_strategy_label or header_strategy,
+                "line_b": parsed_legs[1]["line_number"],
+                "value_b": leg_desc,
+                "message": f"標題策略與逐腿方向衝突：第 {header_strategy_line or 1} 行標題標示 {header_strategy_label}，但逐腿明細為（{leg_desc}）；兩者矛盾，已阻止直接套入，請核對買賣方向與 Call/Put。",
+            })
+
+    # ---- Issue 1: Quantity Model (raw per-leg count vs per-set ratio vs sets) ----
+    qty_val: Optional[int] = None
+    qty_line_no: Optional[int] = None
+    for ln_no, ln in numbered_lines:
+        qm = re.search(r"(?:QTY|QUANTITY|數量|張數)[:：\s]*([+-]?\d+)", ln, re.IGNORECASE)
+        if qm:
+            qty_val = int(qm.group(1))
+            qty_line_no = ln_no
+            break
+
+    raw_qtys = [int(l["raw_leg_qty"]) for l in parsed_legs]
+    g_val = math.gcd(*raw_qtys) if raw_qtys else 1
+    quantity_omitted = qty_val is None
+    quantity_conflict = False
+    ambiguous_quantity = False
+    default_mode = "TOTAL_CONTRACTS"
+    sets_out: Optional[str] = "1"
+    interpretations: List[Dict[str, Any]] = []
+    qty_note = ""
+
+    if parsed_legs:
+        if qty_val is not None:
+            if qty_val <= 0:
+                quantity_conflict = True
+                sets_out = None
+                conflicts.append({
+                    "type": "QUANTITY_CONFLICT",
+                    "line_a": qty_line_no or 1,
+                    "value_a": f"Quantity {qty_val}",
+                    "line_b": parsed_legs[0]["line_number"],
+                    "value_b": "/".join(str(q) for q in raw_qtys),
+                    "message": f"第 {qty_line_no or 1} 行 Quantity（{qty_val}）必須為大於 0 的整數。",
+                })
+            elif all(q % qty_val == 0 for q in raw_qtys):
+                # Standard broker summary: per-leg numbers are TOTAL contracts, Quantity = sets!
+                # Preserves 2:1 ratios (e.g. Sell 4 / Sell 2 + Quantity 2 -> per_set_ratio 2:1, sets 2, total 4/2).
+                default_mode = "TOTAL_CONTRACTS"
+                sets_out = str(qty_val)
+                for l in parsed_legs:
+                    r_per_set = int(l["raw_leg_qty"]) // qty_val
+                    l["per_set_ratio"] = str(r_per_set)
+                    l["ratio"] = str(r_per_set)
+                    l["total_contracts"] = int(l["raw_leg_qty"])
+                ratio_desc = ":".join(l["per_set_ratio"] for l in parsed_legs)
+                tot_desc = " / ".join(f"{l['total_contracts']} 張" for l in parsed_legs)
+                interpretations.append({
+                    "mode": "TOTAL_CONTRACTS",
+                    "label": f"逐腿數字＝實際總張數（推薦）：每組比例 {ratio_desc} × {qty_val} 組 ＝ 平倉總張數（{tot_desc}）",
+                    "sets": str(qty_val),
+                    "per_set_ratios": [l["per_set_ratio"] for l in parsed_legs],
+                    "total_contracts": [l["total_contracts"] for l in parsed_legs],
+                })
+                if qty_val > 1:
+                    alt_ratio_desc = ":".join(str(l["raw_leg_qty"]) for l in parsed_legs)
+                    alt_tot = [int(l["raw_leg_qty"]) * qty_val for l in parsed_legs]
+                    alt_tot_desc = " / ".join(f"{t} 張" for t in alt_tot)
+                    interpretations.append({
+                        "mode": "PER_SET_RATIO",
+                        "label": f"逐腿數字＝每組比例：每組比例 {alt_ratio_desc} × {qty_val} 組 ＝ 平倉總張數（{alt_tot_desc}）",
+                        "sets": str(qty_val),
+                        "per_set_ratios": [str(l["raw_leg_qty"]) for l in parsed_legs],
+                        "total_contracts": alt_tot,
+                    })
+                qty_note = f"已按券商總張數口徑拆解：每組比例 {ratio_desc} × {qty_val} 組 ＝ 總張數 {tot_desc}（每腿只乘組數一次，絕不重複相乘）。"
+            elif g_val == 1 and qty_val > 1:
+                # Reduced per-set ratio on leg lines (e.g. Sell 1 / Buy 1 + Quantity 2)
+                default_mode = "PER_SET_RATIO"
+                sets_out = str(qty_val)
+                for l in parsed_legs:
+                    r_per_set = int(l["raw_leg_qty"])
+                    l["per_set_ratio"] = str(r_per_set)
+                    l["ratio"] = str(r_per_set)
+                    l["total_contracts"] = r_per_set * qty_val
+                ratio_desc = ":".join(l["per_set_ratio"] for l in parsed_legs)
+                tot_desc = " / ".join(f"{l['total_contracts']} 張" for l in parsed_legs)
+                interpretations.append({
+                    "mode": "PER_SET_RATIO",
+                    "label": f"逐腿數字＝每組比例：每組比例 {ratio_desc} × {qty_val} 組 ＝ 平倉總張數（{tot_desc}）",
+                    "sets": str(qty_val),
+                    "per_set_ratios": [l["per_set_ratio"] for l in parsed_legs],
+                    "total_contracts": [l["total_contracts"] for l in parsed_legs],
+                })
+                qty_note = f"逐腿為最簡比例（{ratio_desc}），配合 Quantity {qty_val} 組 ＝ 平倉總張數 {tot_desc}。"
+            else:
+                # Hard conflict, e.g. Sell 2 / Buy 2 + Quantity 3!
+                quantity_conflict = True
+                sets_out = None
+                leg_q_desc = "、".join(f"第 {l['line_number']} 行 {l['raw_leg_qty']} 張" for l in parsed_legs)
+                conflicts.append({
+                    "type": "QUANTITY_CONFLICT",
+                    "line_a": qty_line_no or 1,
+                    "value_a": f"Quantity {qty_val}",
+                    "line_b": parsed_legs[0]["line_number"],
+                    "value_b": leg_q_desc,
+                    "message": f"張數與組數衝突：第 {qty_line_no or 1} 行 Quantity（{qty_val}）與逐腿張數（{leg_q_desc}）無法整除對應，亦非 1:1 比例；已阻止套入，請核對實際張數與組數。",
+                })
+        else:
+            # Quantity line OMITTED in source text (NEVER inherit stale ocSets from previous simulator run!)
+            if g_val == 1:
+                default_mode = "TOTAL_CONTRACTS"
+                sets_out = "1"
+                for l in parsed_legs:
+                    r_per_set = int(l["raw_leg_qty"])
+                    l["per_set_ratio"] = str(r_per_set)
+                    l["ratio"] = str(r_per_set)
+                    l["total_contracts"] = r_per_set
+                ratio_desc = ":".join(l["per_set_ratio"] for l in parsed_legs)
+                tot_desc = " / ".join(f"{l['total_contracts']} 張" for l in parsed_legs)
+                interpretations.append({
+                    "mode": "TOTAL_CONTRACTS",
+                    "label": f"原文省略 Quantity 行，按逐腿總數計 1 組：每組比例 {ratio_desc} × 1 組 ＝ 平倉總張數（{tot_desc}）",
+                    "sets": "1",
+                    "per_set_ratios": [l["per_set_ratio"] for l in parsed_legs],
+                    "total_contracts": [l["total_contracts"] for l in parsed_legs],
+                })
+                qty_note = "原文未提供 Quantity 行；按逐腿實際張數預設為 1 組（絕不沿用模擬器上次組數），請確認張數與每股報價單位。"
+            else:
+                # Quantity omitted AND gcd > 1 (e.g. Sell 2 / Buy 2 without Quantity) -> ambiguous!
+                ambiguous_quantity = True
+                default_mode = "TOTAL_CONTRACTS"
+                sets_out = str(g_val)
+                for l in parsed_legs:
+                    r_div = int(l["raw_leg_qty"]) // g_val
+                    l["per_set_ratio"] = str(r_div)
+                    l["ratio"] = str(r_div)
+                    l["total_contracts"] = int(l["raw_leg_qty"])
+                ratio_div_desc = ":".join(str(q // g_val) for q in raw_qtys)
+                raw_ratio_desc = ":".join(str(q) for q in raw_qtys)
+                tot_desc = " / ".join(f"{q} 張" for q in raw_qtys)
+                interpretations.append({
+                    "mode": "TOTAL_CONTRACTS",
+                    "label": f"解釋 A（{g_val} 組標準組合）：每組比例 {ratio_div_desc} × {g_val} 組 ＝ 平倉總張數（{tot_desc}），報價為每 1 組每股淨價",
+                    "sets": str(g_val),
+                    "per_set_ratios": [str(q // g_val) for q in raw_qtys],
+                    "total_contracts": list(raw_qtys),
+                })
+                interpretations.append({
+                    "mode": "SINGLE_SET_RAW",
+                    "label": f"解釋 B（1 組原比例組合）：每組比例 {raw_ratio_desc} × 1 組 ＝ 平倉總張數（{tot_desc}），報價為整份比例組合報價",
+                    "sets": "1",
+                    "per_set_ratios": [str(q) for q in raw_qtys],
+                    "total_contracts": list(raw_qtys),
+                })
+                qty_note = f"原文未提供 Quantity 行，且逐腿張數具公因數 {g_val}（{raw_ratio_desc}），請明確選擇「{g_val} 組」或「1 組原比例」並核對報價單位後再套入。"
+
+    quantity_model = {
+        "raw_quantity_field": str(abs(qty_val)) if qty_val is not None else None,
+        "quantity_omitted": quantity_omitted,
+        "quantity_conflict": quantity_conflict,
+        "ambiguous_quantity": ambiguous_quantity,
+        "default_mode": default_mode,
+        "sets": sets_out,
+        "gcd": g_val,
+        "interpretations": interpretations,
+        "note": qty_note,
+    }
+
     # Detect multi-leg expectations from header/text
     expected_legs = 1
-    slash_strikes = re.search(r"(?<!/)\b\d+(?:\.\d+)?/\d+(?:\.\d+)?(?:/\d+(?:\.\d+)?/\d+(?:\.\d+)?)?\b(?!/)", text)
-    if slash_strikes and re.search(r"\b\d{1,2}/\d{1,2}/\d{2,4}\b", slash_strikes.group(0)):
-        slash_strikes = None
-    if re.search(r"\b(IRON\s*CONDOR|IRON\s*BUTTERFLY|CONDOR|BUTTERFLY)\b", upper):
+    if header_strategy in ("IRON_CONDOR", "IRON_BUTTERFLY") or re.search(r"\b(IRON\s*CONDOR|IRON\s*BUTTERFLY|CONDOR|BUTTERFLY)\b", upper):
         expected_legs = 4
-    elif slash_strikes:
-        expected_legs = max(2, len(slash_strikes.group(0).split("/")))
+    elif header_strikes:
+        expected_legs = max(2, len(header_strikes))
     elif re.search(r"\b(BULL\s*PUT|BEAR\s*PUT|BULL\s*CALL|BEAR\s*CALL|VERTICAL|SPREAD|STRADDLE|STRANGLE|COLLAR|DIAGONAL|CALENDAR)\b", upper):
         expected_legs = 2
 
@@ -1461,22 +1870,27 @@ def api_ocr_parse_text(req: OcrTextParseReq):
     strategy_date_conflict = (
         len(leg_expiries) > 1
         and bool(re.search(r"\b(BULL\s*PUT|BEAR\s*PUT|BULL\s*CALL|BEAR\s*CALL|VERTICAL)\b", upper))
-        and not bool(re.search(r"\b(DIAGONAL|CALENDAR)\b", upper))
+        and not is_explicit_multi_exp
     )
 
     any_leg_incomplete = any(not (l.get("strike") and l.get("right") and l.get("side") and l.get("expiry")) for l in parsed_legs)
     missing_legs_detected = len(parsed_legs) < expected_legs
     has_date_error = bool(date_errors) or strategy_date_conflict
+    has_conflicts = bool(conflicts) or cross_symbol_conflict or quantity_conflict
     complete_combo = (
         (len(parsed_legs) >= expected_legs)
         and (len(parsed_legs) > 0)
         and (not any_leg_incomplete)
         and (not has_date_error)
         and (not multiplier_conflict)
+        and (not has_conflicts)
+        and (not ambiguous_quantity)
     )
     can_apply = complete_combo
 
     warnings_out: List[str] = []
+    for c in conflicts:
+        warnings_out.append(c["message"])
     if date_errors:
         warnings_out.extend(date_errors)
     if strategy_date_conflict:
@@ -1486,6 +1900,8 @@ def api_ocr_parse_text(req: OcrTextParseReq):
         warnings_out.append(
             f"偵測到各腿乘數／合約規格衝突或非標準（{mult_desc}，括號數字未必代表相同標準交割乘數或可能屬調整合約）；已阻止套入標準價差，請逐腿向券商核實合約規格。"
         )
+    if ambiguous_quantity:
+        warnings_out.append(qty_note)
     if missing_legs_detected:
         warnings_out.append(
             f"偵測到多腿組合文字（預期至少 {expected_legs} 條腿），但只成功解析出 {len(parsed_legs)} 條完整腿；已阻止套入單腿，請補齊缺漏腿文字或手動逐腿核實。"
@@ -1505,8 +1921,7 @@ def api_ocr_parse_text(req: OcrTextParseReq):
     elif re.search(r"\b(BEAR\s*PUT|BULL\s*CALL)\b", upper):
         net_type = "DEBIT"
 
-    qty_m = re.search(r"(?:QTY|QUANTITY|數量|張數)[:：\s]*([+-]?\d+)", text, re.IGNORECASE)
-    quantity = str(abs(int(qty_m.group(1)))) if qty_m else None
+    quantity_field_out = str(abs(qty_val)) if (qty_val is not None and qty_val > 0 and not quantity_conflict) else None
 
     # ONLY parse explicit executed fill / average price — NEVER treat Bid, Ask, Last, or Limit/Order price as fill!
     avg_m = re.search(r"\b(?:AVG|AVERAGE|FILL|EXECUTED|均價|成交價)(?:\s*PRICE)?[:：\s]*\$?(\d+(?:\.\d{1,4})?)", text, re.IGNORECASE)
@@ -1532,17 +1947,31 @@ def api_ocr_parse_text(req: OcrTextParseReq):
         "expected_leg_count": expected_legs,
         "complete_combo": complete_combo,
         "can_apply": can_apply,
+        "cross_symbol_conflict": cross_symbol_conflict,
         "multiplier_conflict": multiplier_conflict,
         "date_error": "; ".join(date_errors) if date_errors else None,
+        "conflicts": conflicts,
+        "quantity_model": quantity_model,
+        "header_meta": {
+            "symbol": header_symbol,
+            "symbol_line": header_symbol_line,
+            "expiry": header_date,
+            "expiry_line": header_date_line,
+            "strikes": header_strikes,
+            "strikes_line": header_strikes_line,
+            "strategy": header_strategy,
+            "strategy_label": header_strategy_label,
+            "strategy_line": header_strategy_line,
+        },
         "incomplete_warning": incomplete_warning,
         "legs": parsed_legs,
         "fields": {
-            "symbol": symbol,
+            "symbol": resolved_symbol,
             "expiry": first_leg.get("expiry") or global_exp,
             "strike": first_leg.get("strike"),
             "right": first_leg.get("right"),
             "side": first_leg.get("side"),
-            "quantity": quantity,
+            "quantity": quantity_field_out,
             "average_price": avg_price,
             "bid": bid_m.group(1) if bid_m else None,
             "ask": ask_m.group(1) if ask_m else None,
@@ -1550,7 +1979,7 @@ def api_ocr_parse_text(req: OcrTextParseReq):
             "net_type": net_type,
             "multiplier": mult_out,
         },
-        "privacy_note": "所有解析均於本機完成，絕不會將截圖、帳號或財務資料傳送至第三方服務；無法確認、有日期歧義或乘數衝突之項目均已留空或阻止套入。",
+        "privacy_note": "所有解析均於本機完成，絕不會將截圖、帳號或財務資料傳送至第三方服務；無法確認、有跨標的、標題矛盾、日期歧義或乘數衝突之項目均已留空或阻止套入。",
     }
 
 

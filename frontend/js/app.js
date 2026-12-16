@@ -111,7 +111,8 @@ function bindNavigation() {
 }
 
 function openMoreMenuModal() {
-  openModal('更多功能（V2.1）', `
+  const ver = state.health?.version || '2.3.2';
+  openModal(`更多功能（V${ver}）`, `
     <div style="display:flex;flex-direction:column;gap:10px;">
       <button type="button" class="btn btn-secondary" data-go-tab="strategies">📚 策略選擇庫（S01–S14 &amp; 課堂規則）</button>
       <button type="button" class="btn btn-secondary" data-go-tab="capital">💰 資金池與倉位試算機</button>
@@ -179,8 +180,13 @@ function bindGlobalControls() {
 async function refreshHealth() {
   const h = await api('/api/health');
   state.health = h;
+  const ver = h.version || '2.3.2';
+  document.title = `Lawrence 期權策略工作台 V${ver}`;
+  document.querySelectorAll('.js-app-version').forEach((el) => {
+    el.textContent = `V${ver}`;
+  });
   document.getElementById('clockBar').textContent =
-    `紐約時間：${h.times.ny} ｜ Las Vegas：${h.times.las_vegas} ｜ V${h.version || '2.3.1'}（多用戶空間隔離｜無自動下單）`;
+    `紐約時間：${h.times.ny} ｜ Las Vegas：${h.times.las_vegas} ｜ V${ver}（多用戶空間隔離｜無自動下單）`;
 }
 
 async function loadSecurityStatus() {

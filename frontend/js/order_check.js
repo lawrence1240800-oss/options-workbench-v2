@@ -16,6 +16,7 @@ let ocDebounceTimer = null;
 let legsEditorGen = 0;
 let ocAbortCtrl = null;
 let lastOcrParsed = null;
+let ocrDraft = null;
 let ocrParseGen = 0;
 let ocrAbortCtrl = null;
 let ocrImageSig = '';
@@ -1022,11 +1023,11 @@ export async function runOrderCheck(seq = ocReqSeq) {
             ` : ''}
           `}
           ${ls.option_only_scope ? `
-            <div class="kv-row"><span>尚餘期權最大毛利（只計期權腿）</span><span class="mono">${ls.remaining_max_gross_profit !== null && ls.remaining_max_gross_profit !== undefined ? fmtUsd(ls.remaining_max_gross_profit) : '無固定上限'}</span></div>
+            <div class="kv-row"><span>尚餘期權最大毛利（只計期權腿）</span><span class="mono">${ls.remaining_max_gross_profit_label ? esc(ls.remaining_max_gross_profit_label) : (ls.remaining_max_gross_profit !== null && ls.remaining_max_gross_profit !== undefined ? fmtUsd(ls.remaining_max_gross_profit) : '未計算')}</span></div>
             <div class="kv-row"><span>只平期權風險口徑</span><span class="mono">只計買回／平倉期權腿成本（不混入正股組合模擬虧損）</span></div>
             ${ls.stock_combo_loss_note ? `<div class="muted-note" style="margin-top:4px;">ℹ️ ${esc(ls.stock_combo_loss_note)}</div>` : ''}
           ` : `
-            <div class="kv-row"><span>尚餘最大毛利 / 最大潛在虧損</span><span class="mono">${ls.remaining_max_gross_profit !== null && ls.remaining_max_gross_profit !== undefined ? fmtUsd(ls.remaining_max_gross_profit) : '無固定上限'} ／ ${ars.has_actual_shortfall ? '⚠️ 理論無上限（未覆蓋空頭 Call）' : (ls.max_potential_loss !== null && ls.max_potential_loss !== undefined ? fmtUsd(ls.max_potential_loss) : '須核對券商')}</span></div>
+            <div class="kv-row"><span>尚餘最大毛利 / 最大潛在虧損</span><span class="mono">${ls.remaining_max_gross_profit_label ? esc(ls.remaining_max_gross_profit_label) : (ls.remaining_max_gross_profit !== null && ls.remaining_max_gross_profit !== undefined ? fmtUsd(ls.remaining_max_gross_profit) : '未計算')} ／ ${ars.has_actual_shortfall ? '⚠️ 理論無上限（未覆蓋空頭 Call）' : (ls.max_potential_loss !== null && ls.max_potential_loss !== undefined ? fmtUsd(ls.max_potential_loss) : '須核對券商')}</span></div>
           `}
         </div>
         ${renderClosingBlock(tp)}
@@ -1134,6 +1135,11 @@ function initScreenshotAndOcr() {
   const brokerEl = document.getElementById('ssBroker');
   const afterHoursEl = document.getElementById('ssAfterHours');
   const applyBtn = document.getElementById('btnApplyOcrToCheck');
+  const confirmCb = document.getElementById('ocrConfirmManualEdits');
+  const confirmBox = document.getElementById('ocrConfirmBox');
+  const confirmLabel = document.getElementById('ocrConfirmLabel');
+  const editDiffAlert = document.getElementById('ocrEditDiffAlert');
+  const qtyModeBox = document.getElementById('ocrQtyModeBox');
   let loadedImg = null;
 
   const currentOcrInputSig = () => JSON.stringify({
@@ -1144,6 +1150,301 @@ function initScreenshotAndOcr() {
     maskApplied: ocrMaskApplied,
   });
 
+  const buildDraftFromResponse = (res) => {
+    const f = res.fields || {};
+    const qm = res.quantity_model || {};
+    const rawLegs = Array.isArray(res.legs) ? res.legs : [];
+    const origExps = rawLegs.map((l) => l.expiry || '').filter(Boolean);
+    const sameOrigExpiry = origExps.length > 0 && new Set(origExps).size === 1;
+    const origSpecMults = rawLegs.map((l) => (l.raw_spec_token ? String(l.multiplier) : null)).filter(Boolean);
+
+    return {
+      symbol: f.symbol || '',
+      origSymbol: f.symbol || '',
+      expiry: f.expiry || '',
+      origExpiry: f.expiry || '',
+      sameOrigExpiry,
+      expiryEditScope: sameOrigExpiry ? 'ALL_SAME_EXPIRY_LEGS' : 'FIRST_LEG_ONLY',
+      net_type: f.net_type || '',
+      origNetType: f.net_type || '',
+      average_price: f.average_price || '',
+      origAvg: f.average_price || '',
+      multiplier: f.multiplier || '',
+      origMult: f.multiplier || '',
+      origSpecMults: Array.from(new Set(origSpecMults)),
+      qtyMode: qm.default_mode || 'TOTAL_CONTRACTS',
+      sets: qm.sets || f.quantity || '',
+      origSets: qm.sets || f.quantity || '',
+      rawQtyField: f.quantity || '',
+      quantityOmitted: Boolean(qm.quantity_omitted),
+      quantityConflict: Boolean(qm.quantity_conflict),
+      ambiguousQuantity: Boolean(qm.ambiguous_quantity),
+      interpretations: Array.isArray(qm.interpretations) ? qm.interpretations : [],
+      qtyNote: qm.note || '',
+      userConfirmed: false,
+      legs: rawLegs.map((l) => ({
+        asset_class: 'OPTION',
+        line_number: l.line_number || null,
+        symbol: l.symbol || f.symbol || '',
+        origSymbol: l.symbol || f.symbol || '',
+        expiry: l.expiry || f.expiry || '',
+        origExpiry: l.expiry || f.expiry || '',
+        strike: l.strike || '',
+        origStrike: l.strike || '',
+        right: l.right || '',
+        origRight: l.right || '',
+        side: l.side || '',
+        origSide: l.side || '',
+        raw_leg_qty: Number(l.raw_leg_qty || 1),
+        per_set_ratio: String(l.per_set_ratio || l.ratio || '1'),
+        origPerSetRatio: String(l.per_set_ratio || l.ratio || '1'),
+        total_contracts: Number(l.total_contracts || l.raw_leg_qty || 1),
+        multiplier: String(l.multiplier || f.multiplier || '100'),
+        origMultiplier: String(l.multiplier || f.multiplier || '100'),
+        raw_spec_token: l.raw_spec_token || null,
+      })),
+    };
+  };
+
+  const evaluateDraftState = () => {
+    const hardBlocks = [];
+    const diffs = [];
+    if (!lastOcrParsed || !ocrDraft) {
+      return { hardBlocks: ['尚未完成本機解析'], diffs, needsConfirm: false, canApplyNow: false };
+    }
+
+    // 1. Original backend hard conflicts (cross-symbol, header-vs-leg conflicts, date errors, mixed/non-standard mult, missing legs, qty conflict)
+    const origConflicts = Array.isArray(lastOcrParsed.conflicts) ? lastOcrParsed.conflicts : [];
+    if (lastOcrParsed.cross_symbol_conflict) {
+      hardBlocks.push('原文包含跨標的合約腿，禁止合併為單一標的標準價差；請於原文修正或分拆後重新解析。');
+    }
+    if (origConflicts.length > 0) {
+      origConflicts.forEach((c) => {
+        if (!hardBlocks.includes(c.message)) hardBlocks.push(c.message);
+      });
+    }
+    if (lastOcrParsed.date_error) {
+      hardBlocks.push(`日期錯誤／歧義：${lastOcrParsed.date_error}`);
+    }
+    if (lastOcrParsed.multiplier_conflict) {
+      hardBlocks.push('原文各腿乘數／規格不一致或屬非標準合約，已阻止套入標準價差，請逐腿向券商核實。');
+    }
+    if (ocrDraft.quantityConflict) {
+      hardBlocks.push('原文 Quantity 與逐腿張數存在矛盾，請先核對並修正原文再重新解析。');
+    }
+    if (!lastOcrParsed.complete_combo && !ocrDraft.ambiguousQuantity && origConflicts.length === 0 && !lastOcrParsed.date_error && !lastOcrParsed.multiplier_conflict) {
+      hardBlocks.push(lastOcrParsed.incomplete_warning || '解析結果不完整，已阻止套入。');
+    }
+
+    // 2. Multiplier edit vs raw (100) contract spec token check (Issue 3C: NEVER allow 50 vs (100)!)
+    const curMult = String(ocrDraft.multiplier || '').trim();
+    const multNum = Number(curMult);
+    if (curMult !== '' && (!Number.isInteger(multNum) || multNum <= 0)) {
+      hardBlocks.push(`合約乘數（${curMult}）無效，必須為大於 0 的整數。`);
+    } else if (curMult !== '' && ocrDraft.origSpecMults.length > 0 && !ocrDraft.origSpecMults.includes(curMult)) {
+      hardBlocks.push(
+        `乘數與原文規格衝突：原文合約腿標示 (${ocrDraft.origSpecMults.join(' / ')})，但核對欄位改為 ${curMult}！未核實實際交割規格前已停止計算與套入（絕不在同一頁混用兩個乘數）。`
+      );
+    } else if (curMult === '' && ocrDraft.origMult) {
+      hardBlocks.push('合約乘數不可留空，請填寫經核實之統一乘數。');
+    }
+
+    // 3. Required draft fields validation
+    const setsNum = Number(ocrDraft.sets);
+    if (!ocrDraft.symbol) {
+      hardBlocks.push('標的代號（Symbol）不可留空。');
+    }
+    if (!ocrDraft.sets || !Number.isInteger(setsNum) || setsNum <= 0) {
+      hardBlocks.push('組數（Quantity / Sets）必須為大於 0 的整數。');
+    }
+    if (!ocrDraft.legs.length) {
+      hardBlocks.push('缺少完整合約腿，無法套入。');
+    } else {
+      ocrDraft.legs.forEach((l, i) => {
+        if (!l.strike || Number(l.strike) <= 0) hardBlocks.push(`第 ${i + 1} 腿行使價無效或留空。`);
+        if (!l.expiry) hardBlocks.push(`第 ${i + 1} 腿到期日不可留空。`);
+        if (!l.right) hardBlocks.push(`第 ${i + 1} 腿缺少 Call / Put。`);
+        if (!l.side) hardBlocks.push(`第 ${i + 1} 腿缺少 Buy / Sell。`);
+      });
+    }
+
+    // 4. Compute exact source-vs-edit diffs (Issue 3)
+    if (ocrDraft.symbol !== ocrDraft.origSymbol) {
+      diffs.push(`標的 Symbol：原文「${ocrDraft.origSymbol || '未識別'}」→ 核對值「${ocrDraft.symbol}」（套用至全部 ${ocrDraft.legs.length} 條腿）`);
+    }
+    if (ocrDraft.expiry !== ocrDraft.origExpiry) {
+      const scopeTxt = ocrDraft.sameOrigExpiry && ocrDraft.legs.length > 1
+        ? `已同步更新全部 ${ocrDraft.legs.length} 條同到期腿`
+        : '只更新第 1 腿';
+      diffs.push(`到期日 Expiration（${scopeTxt}）：原文「${ocrDraft.origExpiry || '未識別'}」→ 核對值「${ocrDraft.expiry}」`);
+    }
+    if (ocrDraft.legs[0]) {
+      const l0 = ocrDraft.legs[0];
+      if (String(l0.strike) !== String(l0.origStrike)) {
+        diffs.push(`第 1 腿 Strike（原文第 ${l0.line_number || 2} 行）：原文「${l0.origStrike}」→ 核對值「${l0.strike}」（與原標題／明細不同，請確認）`);
+      }
+      if (l0.right !== l0.origRight) {
+        diffs.push(`第 1 腿 Call / Put：原文「${l0.origRight}」→ 核對值「${l0.right}」`);
+      }
+      if (l0.side !== l0.origSide) {
+        diffs.push(`第 1 腿 Buy / Sell：原文「${l0.origSide}」→ 核對值「${l0.side}」`);
+      }
+    }
+    if (String(ocrDraft.sets) !== String(ocrDraft.origSets)) {
+      diffs.push(`組數 Quantity：原文預設「${ocrDraft.origSets || '未填'}」→ 核對值「${ocrDraft.sets}」`);
+    }
+    if (String(ocrDraft.average_price || '') !== String(ocrDraft.origAvg || '')) {
+      diffs.push(`成交均價 Average Price：原文「${ocrDraft.origAvg || '未填'}」→ 核對值「${ocrDraft.average_price || '清空'}」`);
+    }
+    if (ocrDraft.net_type !== ocrDraft.origNetType) {
+      diffs.push(`收付方向 Net Type：原文「${ocrDraft.origNetType || '未識別'}」→ 核對值「${ocrDraft.net_type}」`);
+    }
+    if (curMult !== String(ocrDraft.origMult || '') && ocrDraft.origSpecMults.length === 0) {
+      diffs.push(`合約乘數 Multiplier：原文「${ocrDraft.origMult || '未識別'}」→ 核對值「${curMult}」`);
+    }
+
+    const needsConfirm = (hardBlocks.length === 0) && (diffs.length > 0 || ocrDraft.quantityOmitted || ocrDraft.ambiguousQuantity);
+    const canApplyNow = (hardBlocks.length === 0) && (!needsConfirm || Boolean(ocrDraft.userConfirmed));
+    return { hardBlocks, diffs, needsConfirm, canApplyNow };
+  };
+
+  const renderOcrDraftUi = () => {
+    const legsBox = document.getElementById('ocrLegsPreview');
+    const incAlert = document.getElementById('ocrIncompleteAlert');
+    if (!lastOcrParsed || !ocrDraft) return;
+
+    const { hardBlocks, diffs, needsConfirm, canApplyNow } = evaluateDraftState();
+
+    // 1. Original backend warnings / conflicts banner
+    if (incAlert) {
+      const origConflicts = Array.isArray(lastOcrParsed.conflicts) ? lastOcrParsed.conflicts : [];
+      if (origConflicts.length > 0) {
+        incAlert.innerHTML = origConflicts.map((c) => `<div>🛑 ${esc(c.message)}</div>`).join('');
+        incAlert.classList.remove('hidden');
+      } else if (lastOcrParsed.incomplete_warning) {
+        incAlert.textContent = `🛑 ${lastOcrParsed.incomplete_warning}`;
+        incAlert.classList.remove('hidden');
+      } else {
+        incAlert.textContent = '';
+        incAlert.classList.add('hidden');
+      }
+    }
+
+    // 2. Quantity interpretation box (每組比例 × 組數 ＝ 平倉總張數)
+    if (qtyModeBox) {
+      const interps = ocrDraft.interpretations || [];
+      if (interps.length > 0 || ocrDraft.quantityOmitted) {
+        let qHtml = `<div><strong>📐 張數與組數拆解（每組比例 × 組數 ＝ 平倉總張數，每腿只乘一次）：</strong></div>`;
+        if (ocrDraft.qtyNote) {
+          qHtml += `<div class="muted-note" style="margin:4px 0;color:var(--text);">${esc(ocrDraft.qtyNote)}</div>`;
+        }
+        if (interps.length > 1) {
+          qHtml += `<div style="display:flex;flex-direction:column;gap:4px;margin-top:6px;">` +
+            interps.map((it) => `
+              <label class="checkbox-row" style="font-size:12.5px;">
+                <input type="radio" name="ocrQtyModeRadio" value="${esc(it.mode)}" ${ocrDraft.qtyMode === it.mode ? 'checked' : ''} />
+                <span>${esc(it.label)}</span>
+              </label>
+            `).join('') + `</div>`;
+        } else if (interps.length === 1) {
+          qHtml += `<div class="mono" style="margin-top:4px;">• ${esc(interps[0].label)}</div>`;
+        }
+        qtyModeBox.innerHTML = qHtml;
+        qtyModeBox.className = `alert-item ${ocrDraft.ambiguousQuantity || ocrDraft.quantityOmitted ? 'warn' : ''}`;
+        qtyModeBox.classList.remove('hidden');
+
+        qtyModeBox.querySelectorAll('input[name="ocrQtyModeRadio"]').forEach((radio) => {
+          radio.addEventListener('change', () => {
+            if (!radio.checked || !ocrDraft) return;
+            const chosen = (ocrDraft.interpretations || []).find((it) => it.mode === radio.value);
+            if (!chosen) return;
+            ocrDraft.qtyMode = chosen.mode;
+            ocrDraft.sets = String(chosen.sets);
+            ocrDraft.legs.forEach((l, idx) => {
+              l.per_set_ratio = String(chosen.per_set_ratios[idx] || '1');
+              l.total_contracts = Number(chosen.total_contracts[idx] || (Number(l.per_set_ratio) * Number(ocrDraft.sets)));
+            });
+            document.getElementById('ocrQty').value = ocrDraft.sets;
+            ocrDraft.userConfirmed = false;
+            if (confirmCb) confirmCb.checked = false;
+            renderOcrDraftUi();
+          });
+        });
+      } else {
+        qtyModeBox.innerHTML = '';
+        qtyModeBox.classList.add('hidden');
+      }
+    }
+
+    // 3. Per-leg preview cards directly from unified ocrDraft
+    if (legsBox) {
+      const multConflictNow = Boolean(lastOcrParsed.multiplier_conflict)
+        || (ocrDraft.multiplier && ocrDraft.origSpecMults.length > 0 && !ocrDraft.origSpecMults.includes(String(ocrDraft.multiplier).trim()));
+      const effSets = Number(ocrDraft.sets) > 0 ? Number(ocrDraft.sets) : '?';
+      legsBox.innerHTML = ocrDraft.legs.length
+        ? ocrDraft.legs.map((l, i) => {
+            const editedBadges = [];
+            if (String(l.strike) !== String(l.origStrike)) editedBadges.push(`Strike ${l.origStrike}→${l.strike}`);
+            if (l.expiry !== l.origExpiry) editedBadges.push(`到期 ${l.origExpiry}→${l.expiry}`);
+            if (l.side !== l.origSide) editedBadges.push(`方向 ${l.origSide}→${l.side}`);
+            if (l.right !== l.origRight) editedBadges.push(`類型 ${l.origRight}→${l.right}`);
+            if (l.symbol !== l.origSymbol) editedBadges.push(`標的 ${l.origSymbol || '?'}→${l.symbol}`);
+            const multFlag = multConflictNow || (l.multiplier && l.multiplier !== '100');
+            const symFlag = Boolean(lastOcrParsed.cross_symbol_conflict);
+            const effMult = ocrDraft.multiplier || l.multiplier || '?';
+            const totCts = (typeof effSets === 'number') ? Number(l.per_set_ratio || 1) * effSets : '?';
+            return `
+              <div class="closing-leg-row" data-ocr-leg-idx="${i}" style="${multFlag || symFlag ? 'border-color:var(--danger);' : (editedBadges.length ? 'border-color:var(--warn);' : '')}">
+                <div class="closing-leg-main">
+                  <strong>第 ${i + 1} 腿${l.line_number ? `（第 ${l.line_number} 行）` : ''}</strong>
+                  <span class="${symFlag ? 'tag tag-danger' : ''}">${esc(l.symbol || '?')}</span>
+                  <span class="mono">${esc(l.expiry || '未識別／無效日期')}</span>
+                  <span class="tag ${l.side === 'SELL' ? 'tag-credit' : 'tag-debit'}">${esc(l.side === 'SELL' ? 'SELL 賣出' : 'BUY 買入')}</span>
+                  <span class="mono">${esc(l.strike || '?')} ${esc(l.right || '?')}</span>
+                  ${editedBadges.length ? `<span class="tag tag-warn">已改：${esc(editedBadges.join('｜'))}</span>` : ''}
+                </div>
+                <span class="${multFlag ? 'tag tag-danger' : 'closing-leg-qty'} mono">每組 ${esc(l.per_set_ratio)} × ${esc(effSets)} 組 ＝ 平倉 ${esc(totCts)} 張 (${esc(effMult)})</span>
+              </div>
+            `;
+          }).join('')
+        : '<div class="alert-item danger">未能解析出任何完整期權腿，請檢查文字格式。</div>';
+    }
+
+    // 4. Edit diff / hard block alert + confirmation checkbox
+    if (editDiffAlert) {
+      const editOnlyHardBlocks = hardBlocks.filter((m) => !(lastOcrParsed.incomplete_warning || '').includes(m));
+      if (editOnlyHardBlocks.length > 0) {
+        editDiffAlert.className = 'alert-item danger';
+        editDiffAlert.innerHTML = editOnlyHardBlocks.map((m) => `<div>🛑 ${esc(m)}</div>`).join('');
+        editDiffAlert.classList.remove('hidden');
+      } else if (diffs.length > 0) {
+        editDiffAlert.className = 'alert-item warn';
+        editDiffAlert.innerHTML = `<div><strong>⚠️ 核對欄位與原文存在以下差異（須勾選確認先可套入）：</strong></div>` +
+          diffs.map((dTxt) => `<div>• ${esc(dTxt)}</div>`).join('');
+        editDiffAlert.classList.remove('hidden');
+      } else if (ocrDraft.quantityOmitted || ocrDraft.ambiguousQuantity) {
+        editDiffAlert.className = 'alert-item warn';
+        editDiffAlert.innerHTML = `<div>⚠️ 原文省略 Quantity 行；目前按核對值 <strong>${esc(ocrDraft.sets || '?')} 組</strong> 計算（絕不沿用模擬器上次組數），請勾選下方確認方塊再套入。</div>`;
+        editDiffAlert.classList.remove('hidden');
+      } else {
+        editDiffAlert.innerHTML = '';
+        editDiffAlert.classList.add('hidden');
+      }
+    }
+
+    if (confirmBox) {
+      confirmBox.classList.toggle('hidden', !needsConfirm);
+      if (confirmLabel && needsConfirm) {
+        confirmLabel.textContent = diffs.length > 0
+          ? '我已核對上述修改與原文差異，確認以核對後數值套入模擬器（再改任何欄位會即時撤銷此確認）'
+          : `我已核實原文省略 Quantity，確認以 ${ocrDraft.sets} 組（每組比例 × 組數 ＝ 平倉總張數）套入模擬器`;
+      }
+    }
+    if (applyBtn) {
+      applyBtn.disabled = !canApplyNow;
+    }
+  };
+
   const invalidateOcrPreview = (reason = '輸入已修改') => {
     ocrParseGen += 1;
     if (ocrAbortCtrl) {
@@ -1152,7 +1453,12 @@ function initScreenshotAndOcr() {
     }
     const hadPreview = Boolean(lastOcrParsed) || !document.getElementById('ssVerifyBox')?.classList.contains('hidden');
     lastOcrParsed = null;
+    ocrDraft = null;
     if (applyBtn) applyBtn.disabled = true;
+    if (confirmCb) confirmCb.checked = false;
+    if (confirmBox) confirmBox.classList.add('hidden');
+    if (editDiffAlert) { editDiffAlert.innerHTML = ''; editDiffAlert.classList.add('hidden'); }
+    if (qtyModeBox) { qtyModeBox.innerHTML = ''; qtyModeBox.classList.add('hidden'); }
 
     ['ocrSym', 'ocrExp', 'ocrStrike', 'ocrRight', 'ocrSide', 'ocrQty', 'ocrAvg', 'ocrBidAsk', 'ocrNetType', 'ocrMult'].forEach((id) => {
       const el = document.getElementById(id);
@@ -1168,6 +1474,63 @@ function initScreenshotAndOcr() {
   };
 
   if (applyBtn) applyBtn.disabled = true;
+
+  // Bind live edits on ALL editable verification fields -> single ocrDraft source of truth + invalidate prior confirmation!
+  const onVerifyFieldEdited = (id) => {
+    if (!ocrDraft || !lastOcrParsed) return;
+    // Any edit immediately invalidates previous confirmation!
+    ocrDraft.userConfirmed = false;
+    if (confirmCb) confirmCb.checked = false;
+
+    const val = (document.getElementById(id)?.value || '').trim();
+    if (id === 'ocrSym') {
+      const symU = val.toUpperCase();
+      ocrDraft.symbol = symU;
+      ocrDraft.legs.forEach((l) => { l.symbol = symU; });
+    } else if (id === 'ocrExp') {
+      ocrDraft.expiry = val;
+      if (ocrDraft.sameOrigExpiry) {
+        ocrDraft.legs.forEach((l) => { l.expiry = val; });
+      } else if (ocrDraft.legs[0]) {
+        ocrDraft.legs[0].expiry = val;
+      }
+    } else if (id === 'ocrStrike') {
+      if (ocrDraft.legs[0]) ocrDraft.legs[0].strike = val;
+    } else if (id === 'ocrRight') {
+      if (ocrDraft.legs[0]) ocrDraft.legs[0].right = val;
+    } else if (id === 'ocrSide') {
+      if (ocrDraft.legs[0]) ocrDraft.legs[0].side = val;
+    } else if (id === 'ocrQty') {
+      ocrDraft.sets = val;
+      const qNum = Number(val);
+      if (Number.isInteger(qNum) && qNum > 0) {
+        ocrDraft.legs.forEach((l) => {
+          l.total_contracts = Number(l.per_set_ratio || 1) * qNum;
+        });
+      }
+    } else if (id === 'ocrAvg') {
+      ocrDraft.average_price = val;
+    } else if (id === 'ocrNetType') {
+      ocrDraft.net_type = val;
+    } else if (id === 'ocrMult') {
+      ocrDraft.multiplier = val;
+      ocrDraft.legs.forEach((l) => { l.multiplier = val; });
+    }
+    renderOcrDraftUi();
+  };
+
+  ['ocrSym', 'ocrExp', 'ocrStrike', 'ocrRight', 'ocrSide', 'ocrQty', 'ocrAvg', 'ocrNetType', 'ocrMult'].forEach((id) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.addEventListener('input', () => onVerifyFieldEdited(id));
+    el.addEventListener('change', () => onVerifyFieldEdited(id));
+  });
+
+  confirmCb?.addEventListener('change', () => {
+    if (!ocrDraft) return;
+    ocrDraft.userConfirmed = Boolean(confirmCb.checked);
+    renderOcrDraftUi();
+  });
 
   // Issue C: Any change to source text, paste, broker format, after-hours flag, image, or mask IMMEDIATELY invalidates old preview!
   ['input', 'change', 'paste'].forEach((evt) => {
@@ -1228,6 +1591,7 @@ function initScreenshotAndOcr() {
       'NVDA Dec31\u201926 155/145 Bull Put',
       'Sell 1 Dec31\u201926 155 Put (100)',
       'Buy 1 Dec31\u201926 145 Put (100)',
+      'Quantity 1',
       'Bid 8.00 Ask 11.95 Last 8.70',
     ].join('\n');
     showToast('已填入多腿範例文字（含 iPhone Live Text 彎撇號），請按「本機解析至核對畫面」');
@@ -1261,13 +1625,16 @@ function initScreenshotAndOcr() {
       if (reqGen !== ocrParseGen || currentOcrInputSig() !== reqSig) return;
 
       lastOcrParsed = { ...res, _gen: reqGen, _sig: reqSig };
+      ocrDraft = buildDraftFromResponse(res);
+      if (confirmCb) confirmCb.checked = false;
+
       const f = res.fields || {};
-      const legs = res.legs || [];
       document.getElementById('ocrSym').value = f.symbol || '';
       document.getElementById('ocrExp').value = f.expiry || '';
       document.getElementById('ocrStrike').value = f.strike || '';
       document.getElementById('ocrRight').value = f.right || '';
       document.getElementById('ocrSide').value = f.side || '';
+      // Keep Quantity input faithfully reflecting raw source (blank if omitted in raw text!)
       document.getElementById('ocrQty').value = f.quantity || '';
       document.getElementById('ocrAvg').value = f.average_price || '';
       const qParts = [f.bid ? `Bid ${f.bid}` : null, f.ask ? `Ask ${f.ask}` : null, f.last ? `Last ${f.last}` : null].filter(Boolean);
@@ -1276,45 +1643,12 @@ function initScreenshotAndOcr() {
       document.getElementById('ocrMult').value = f.multiplier || '';
       document.getElementById('ssQuoteBadge').textContent = res.quote_status_label;
 
-      const legsBox = document.getElementById('ocrLegsPreview');
-      if (legsBox) {
-        legsBox.innerHTML = legs.length
-          ? legs.map((l, i) => {
-              const multFlag = l.multiplier && l.multiplier !== '100';
-              return `
-                <div class="closing-leg-row" style="${multFlag || res.multiplier_conflict ? 'border-color:var(--danger);' : ''}">
-                  <div class="closing-leg-main">
-                    <strong>第 ${i + 1} 腿</strong>
-                    <span>${esc(l.symbol || f.symbol || '?')}</span>
-                    <span class="mono">${esc(l.expiry || '未識別／無效日期')}</span>
-                    <span class="tag ${l.side === 'SELL' ? 'tag-credit' : 'tag-debit'}">${esc(l.side === 'SELL' ? 'SELL 賣出' : 'BUY 買入')}</span>
-                    <span class="mono">${esc(l.strike || '?')} ${esc(l.right || '?')}</span>
-                  </div>
-                  <span class="${multFlag || res.multiplier_conflict ? 'tag tag-danger' : 'closing-leg-qty'} mono">× ${esc(l.ratio || '1')} 張 (${esc(l.multiplier || '?')})</span>
-                </div>
-              `;
-            }).join('')
-          : '<div class="alert-item danger">未能解析出任何完整期權腿，請檢查文字格式。</div>';
-      }
-
-      const incAlert = document.getElementById('ocrIncompleteAlert');
-      if (incAlert) {
-        if (res.incomplete_warning) {
-          incAlert.textContent = `🛑 ${res.incomplete_warning}`;
-          incAlert.classList.remove('hidden');
-        } else {
-          incAlert.textContent = '';
-          incAlert.classList.add('hidden');
-        }
-      }
-      if (applyBtn) {
-        applyBtn.disabled = !res.can_apply;
-      }
-
+      renderOcrDraftUi();
       document.getElementById('ssVerifyBox').classList.remove('hidden');
-      showToast(res.can_apply
-        ? `本機解析完成（共 ${legs.length} 條腿）！未確認成交價已保持空白，請逐腿核對`
-        : '偵測到不完整、日期錯誤或乘數衝突，已阻止套入，請檢查紅字提示', !res.can_apply);
+      const { hardBlocks } = evaluateDraftState();
+      showToast(hardBlocks.length === 0
+        ? `本機解析完成（共 ${ocrDraft.legs.length} 條腿）！請核對「每組比例 × 組數 ＝ 平倉總張數」後再套入`
+        : '偵測到跨標的、標題衝突、日期錯誤或乘數衝突，已阻止套入，請檢查紅字提示', hardBlocks.length > 0);
     } catch (err) {
       if (err && err.name === 'AbortError') return;
       if (reqGen !== ocrParseGen) return;
@@ -1324,75 +1658,70 @@ function initScreenshotAndOcr() {
 
   applyBtn.addEventListener('click', () => {
     // Issue C: Double-verify generation & live source match before applying!
-    if (!lastOcrParsed || lastOcrParsed._gen !== ocrParseGen || lastOcrParsed._sig !== currentOcrInputSig()) {
+    if (!lastOcrParsed || !ocrDraft || lastOcrParsed._gen !== ocrParseGen || lastOcrParsed._sig !== currentOcrInputSig()) {
       invalidateOcrPreview('來源內容已變動');
       return showToast('輸入文字／設定已修改，舊預覽已作廢，請先重新解析再套入！', true);
     }
-    if (!lastOcrParsed.can_apply || lastOcrParsed.multiplier_conflict || lastOcrParsed.date_error) {
-      return showToast('未能確認完整組合、日期有歧義或乘數不一致，已阻止套入！', true);
-    }
-    const sym = document.getElementById('ocrSym').value.trim().toUpperCase();
-    const exp = document.getElementById('ocrExp').value;
-    const strike = document.getElementById('ocrStrike').value;
-    const right = document.getElementById('ocrRight').value;
-    const side = document.getElementById('ocrSide').value;
-    const qty = document.getElementById('ocrQty').value;
-    const avg = document.getElementById('ocrAvg').value;
-    const nt = document.getElementById('ocrNetType').value;
-    const mult = document.getElementById('ocrMult').value;
-
-    const parsedLegs = (Array.isArray(lastOcrParsed.legs) && lastOcrParsed.legs.length > 0)
-      ? lastOcrParsed.legs
-      : null;
-
-    if (!parsedLegs && (!strike || !right || !side || !exp)) {
-      return showToast('請先喺核對畫面補齊到期日、Strike、Call/Put 同 Buy/Sell', true);
+    const { hardBlocks, needsConfirm, canApplyNow } = evaluateDraftState();
+    if (!canApplyNow) {
+      if (hardBlocks.length > 0) return showToast(hardBlocks[0], true);
+      if (needsConfirm && !ocrDraft.userConfirmed) return showToast('請先勾選確認核對差異／組數口徑後再套入！', true);
+      return showToast('未能確認完整組合，已阻止套入！', true);
     }
 
-    // Issue D: Guard per-leg multipliers even if user edited fields manually
-    if (parsedLegs) {
-      const mSet = new Set(parsedLegs.map((l) => String(l.multiplier || mult || '100')));
-      if (mSet.size > 1) {
-        return showToast('各腿乘數不一致，已阻止套入標準價差！', true);
-      }
-    }
-
+    // Issue 1 & 3: Start from a CLEAN DRAFT (NEVER inherit stale ocSets / ocFees / old legs / old multipliers!)
     legsEditorGen += 1;
     clearOrderCheckVerification('套入 OCR 核對組合');
-    if (sym) {
-      document.getElementById('ocSymbol').value = sym;
-      lastOrderCheckSymbol = sym;
-      syncXspSettlementHint();
-    }
-    if (nt) document.getElementById('ocNetType').value = nt;
-    // NEVER fabricate fill price from Bid/Ask/Last! Leave ocPrice blank if no actual fill price!
-    document.getElementById('ocPrice').value = avg || '';
-    if (qty) document.getElementById('ocSets').value = qty;
-    if (mult) document.getElementById('ocMult').value = mult;
+    document.getElementById('ocFees').value = '0';
+    const tgtNetEl = document.getElementById('ocTargetNetDollars');
+    if (tgtNetEl) tgtNetEl.value = '';
+    const custPctEl = document.getElementById('ocCustomTpPct');
+    if (custPctEl) custPctEl.value = '';
 
-    if (parsedLegs && parsedLegs.length > 1) {
-      ocLegs = parsedLegs.map((l) => ({
-        asset_class: 'OPTION',
-        right: l.right,
-        side: l.side,
-        strike: l.strike,
-        expiry: l.expiry || exp,
-        ratio: l.ratio || '1',
-        multiplier: l.multiplier || mult || '100',
-      }));
-    } else {
-      ocLegs = [{
-        asset_class: 'OPTION',
-        right,
-        side,
-        strike,
-        expiry: exp,
-        ratio: '1',
-        multiplier: mult || '100',
-      }];
+    const sym = ocrDraft.symbol;
+    const effSets = String(ocrDraft.sets);
+    const effMult = String(ocrDraft.multiplier || '100');
+
+    document.getElementById('ocSymbol').value = sym;
+    lastOrderCheckSymbol = sym;
+    syncXspSettlementHint();
+    if (ocrDraft.net_type) document.getElementById('ocNetType').value = ocrDraft.net_type;
+    // NEVER fabricate fill price from Bid/Ask/Last! Leave ocPrice blank if no actual fill price!
+    document.getElementById('ocPrice').value = ocrDraft.average_price || '';
+    // ALWAYS overwrite ocSets from verified ocrDraft (NEVER leave previous simulator sets like 3!)
+    document.getElementById('ocSets').value = effSets;
+    document.getElementById('ocMult').value = effMult;
+
+    // Sync ocIntent to recognized header strategy when clean & matching
+    const stratMap = {
+      BULL_PUT: 'S04',
+      BEAR_PUT: 'S08',
+      BULL_CALL: 'S03',
+      BEAR_CALL: 'S09',
+      IRON_CONDOR: 'S10',
+      DIAGONAL: 'DIAGONAL_SPREAD',
+      CALENDAR: 'CALENDAR_SPREAD',
+    };
+    const hdrStrat = lastOcrParsed.header_meta?.strategy;
+    const intentEl = document.getElementById('ocIntent');
+    if (hdrStrat && stratMap[hdrStrat] && intentEl && Array.from(intentEl.options).some((o) => o.value === stratMap[hdrStrat])) {
+      intentEl.value = stratMap[hdrStrat];
     }
+
+    // Single source of truth: build simulator legs strictly from verified ocrDraft.legs using per_set_ratio (NEVER raw total!)
+    ocLegs = ocrDraft.legs.map((l) => ({
+      asset_class: 'OPTION',
+      symbol: l.symbol || sym,
+      right: l.right,
+      side: l.side,
+      strike: String(l.strike),
+      expiry: l.expiry,
+      ratio: String(l.per_set_ratio || '1'),
+      multiplier: effMult,
+    }));
+
     renderLegsEditor();
     markDirtyAndSchedule(true);
-    showToast(`已由 OCR 核對畫面套入 ${ocLegs.length} 條腿至模擬器${avg ? '' : '（未有成交價，請手動輸入實際淨價）'}`);
+    showToast(`已由 OCR 核對畫面套入 ${ocLegs.length} 條腿（${effSets} 組，乘數 ${effMult}）至模擬器${ocrDraft.average_price ? '' : '（未有成交價，請手動輸入實際淨價）'}`);
   });
 }

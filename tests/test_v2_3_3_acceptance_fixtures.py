@@ -199,6 +199,42 @@ class TestV233AcceptanceFixtures(unittest.TestCase):
         self.assertEqual(oc_c3["payoff"]["breakevens_gross"], ["148.00"])
         self.assertEqual(oc_c3["take_profit"]["closing_legs"][0]["strike"], "150")
 
+    def test_R1_to_R5_sequential_import_suspension_and_fixed_B_calculation(self) -> None:
+        # Verify B rejected ((100)/(50)) vs B fixed ((100)/(100)) -> 150/145 Max Loss $300, BE $148
+        b_bad = (
+            "NVDA Dec31\u201926 150/145 Bull Put\n"
+            "Sell 1 Dec31\u201926 150 Put (100)\n"
+            "Buy 1 Dec31\u201926 145 Put (50)\n"
+            "Quantity 1\n"
+            "Average Price 2.00\n"
+            "Net Credit"
+        )
+        db_bad = self.client.post("/api/ocr/parse-text", {"raw_text": b_bad})["json"]
+        self.assertFalse(db_bad["can_apply"])
+        self.assertTrue(db_bad["multiplier_conflict"])
+
+        b_fixed = b_bad.replace("(50)", "(100)")
+        db_ok = self.client.post("/api/ocr/parse-text", {"raw_text": b_fixed})["json"]
+        self.assertTrue(db_ok["can_apply"])
+        oc_b = self._order_check_from_parsed(db_ok)
+        self.assertEqual(oc_b["quote_clarification"]["total_order_amount"], "200.00")
+        self.assertEqual(oc_b["payoff"]["max_gross_profit"], "200.00")
+        self.assertEqual(oc_b["payoff"]["max_gross_loss"], "300.00")
+        self.assertEqual(oc_b["payoff"]["breakevens_gross"], ["148.00"])
+        self.assertEqual([(c["close_action"], c["strike"], c["total_contracts"]) for c in oc_b["take_profit"]["closing_legs"]], [("BTC", "150", 1), ("STC", "145", 1)])
+
+        # Verify frontend R1-R5 suspension & cancel/restore hooks exist
+        from pathlib import Path
+        root = Path(__file__).resolve().parent.parent
+        html_txt = (root / "frontend" / "index.html").read_text(encoding="utf-8")
+        js_txt = (root / "frontend" / "js" / "order_check.js").read_text(encoding="utf-8")
+        self.assertIn("btnCancelOcrImport", html_txt)
+        self.assertIn("取消匯入，返回上一單", html_txt)
+        self.assertIn("新資料未套入，已暫停顯示上一單結果", js_txt)
+        self.assertIn("suspendPreviousResultForOcr", js_txt)
+        self.assertIn("cancelOcrImportAndRestorePrevious", js_txt)
+        self.assertIn("if (ocrResultSuspended) return;", js_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

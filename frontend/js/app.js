@@ -111,7 +111,7 @@ function bindNavigation() {
 }
 
 function openMoreMenuModal() {
-  const ver = state.health?.version || '2.3.2';
+  const ver = state.health?.version || '2.3.3';
   openModal(`更多功能（V${ver}）`, `
     <div style="display:flex;flex-direction:column;gap:10px;">
       <button type="button" class="btn btn-secondary" data-go-tab="strategies">📚 策略選擇庫（S01–S14 &amp; 課堂規則）</button>
@@ -180,7 +180,7 @@ function bindGlobalControls() {
 async function refreshHealth() {
   const h = await api('/api/health');
   state.health = h;
-  const ver = h.version || '2.3.2';
+  const ver = h.version || '2.3.3';
   document.title = `Lawrence 期權策略工作台 V${ver}`;
   document.querySelectorAll('.js-app-version').forEach((el) => {
     el.textContent = `V${ver}`;

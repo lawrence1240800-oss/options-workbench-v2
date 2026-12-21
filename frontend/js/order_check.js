@@ -252,6 +252,10 @@ export function initOrderCheck(strategies, onSendToTrade, healthInfo = null, get
         const curSym = (el.value || '').trim().toUpperCase();
         syncXspSettlementHint();
         if (curSym !== lastOrderCheckSymbol) {
+          const legSyms = new Set(ocLegs.map((l) => String(l.symbol || '').trim().toUpperCase()).filter(Boolean));
+          if (legSyms.size <= 1) {
+            ocLegs.forEach((l) => { l.symbol = curSym; });
+          }
           lastOrderCheckSymbol = curSym;
           clearOrderCheckVerification('標的已切換');
         }
@@ -564,7 +568,7 @@ function collectOrderCheckPayload() {
   const mult = (document.getElementById('ocMult').value || '').trim();
   const legs = ocLegs.map((l) => ({
     ...l,
-    symbol: sym,
+    symbol: (l.symbol && String(l.symbol).trim()) ? String(l.symbol).trim().toUpperCase() : sym,
     multiplier: l.asset_class === 'STOCK' ? '1' : (l.multiplier !== undefined && l.multiplier !== null && String(l.multiplier).trim() !== '' ? String(l.multiplier).trim() : mult),
     open_action: l.asset_class === 'STOCK' ? l.side : (l.side === 'SELL' ? 'STO' : 'BTO'),
   }));
@@ -750,6 +754,7 @@ export async function runOrderCheck(seq = ocReqSeq) {
 
       document.getElementById('btnSwitchToNvdaExample')?.addEventListener('click', () => {
         document.getElementById('ocSymbol').value = 'NVDA';
+        ocLegs.forEach((l) => { l.symbol = 'NVDA'; });
         lastOrderCheckSymbol = 'NVDA';
         syncXspSettlementHint();
         clearOrderCheckVerification('改用股票示例 NVDA');
@@ -1153,6 +1158,7 @@ function initScreenshotAndOcr() {
   const buildDraftFromResponse = (res) => {
     const f = res.fields || {};
     const qm = res.quantity_model || {};
+    const hm = res.header_meta || {};
     const rawLegs = Array.isArray(res.legs) ? res.legs : [];
     const origExps = rawLegs.map((l) => l.expiry || '').filter(Boolean);
     const sameOrigExpiry = origExps.length > 0 && new Set(origExps).size === 1;
@@ -1173,20 +1179,23 @@ function initScreenshotAndOcr() {
       origMult: f.multiplier || '',
       origSpecMults: Array.from(new Set(origSpecMults)),
       qtyMode: qm.default_mode || 'TOTAL_CONTRACTS',
+      origQtyMode: qm.default_mode || 'TOTAL_CONTRACTS',
       sets: qm.sets || f.quantity || '',
       origSets: qm.sets || f.quantity || '',
       rawQtyField: f.quantity || '',
       quantityOmitted: Boolean(qm.quantity_omitted),
       quantityConflict: Boolean(qm.quantity_conflict),
       ambiguousQuantity: Boolean(qm.ambiguous_quantity),
+      requiresDateVerification: Boolean(res.requires_date_verification),
+      headerDateNote: hm.date_note || '',
       interpretations: Array.isArray(qm.interpretations) ? qm.interpretations : [],
-      qtyNote: qm.note || '',
       userConfirmed: false,
       legs: rawLegs.map((l) => ({
         asset_class: 'OPTION',
         line_number: l.line_number || null,
-        symbol: l.symbol || f.symbol || '',
-        origSymbol: l.symbol || f.symbol || '',
+        explicit_symbols: Array.isArray(l.explicit_symbols) ? [...l.explicit_symbols] : [],
+        symbol: l.symbol || (res.cross_symbol_conflict ? '' : (f.symbol || '')),
+        origSymbol: l.symbol || (res.cross_symbol_conflict ? '' : (f.symbol || '')),
         expiry: l.expiry || f.expiry || '',
         origExpiry: l.expiry || f.expiry || '',
         strike: l.strike || '',
@@ -1199,11 +1208,29 @@ function initScreenshotAndOcr() {
         per_set_ratio: String(l.per_set_ratio || l.ratio || '1'),
         origPerSetRatio: String(l.per_set_ratio || l.ratio || '1'),
         total_contracts: Number(l.total_contracts || l.raw_leg_qty || 1),
+        origTotalContracts: Number(l.total_contracts || l.raw_leg_qty || 1),
         multiplier: String(l.multiplier || f.multiplier || '100'),
         origMultiplier: String(l.multiplier || f.multiplier || '100'),
         raw_spec_token: l.raw_spec_token || null,
       })),
     };
+  };
+
+  const computeLiveQtySummary = () => {
+    if (!ocrDraft || !ocrDraft.legs.length) return '';
+    const interps = ocrDraft.interpretations || [];
+    const activeInterp = interps.find((it) => it.mode === ocrDraft.qtyMode) || null;
+    const effSets = Number(ocrDraft.sets) > 0 ? Number(ocrDraft.sets) : null;
+    const ratioDesc = ocrDraft.legs.map((l) => l.per_set_ratio || '1').join(':');
+    const totDesc = ocrDraft.legs
+      .map((l) => (effSets !== null ? `${Number(l.per_set_ratio || 1) * effSets} 張` : '? 張'))
+      .join(' / ');
+    const title = activeInterp?.title
+      || (ocrDraft.qtyMode === 'PER_SET_RATIO'
+        ? '逐腿數字＝每組比例'
+        : (ocrDraft.qtyMode === 'SINGLE_SET_RAW' ? '1 組原比例組合' : '逐腿數字＝實際總張數'));
+    const setsLabel = effSets !== null ? `${effSets} 組` : '未確認組數';
+    return `目前選擇【${title}】：每組比例 ${ratioDesc} × ${setsLabel} ＝ 平倉總張數 ${totDesc}（與下方逐腿預覽、套入及平倉明細使用同一份資料）。`;
   };
 
   const evaluateDraftState = () => {
@@ -1213,10 +1240,14 @@ function initScreenshotAndOcr() {
       return { hardBlocks: ['尚未完成本機解析'], diffs, needsConfirm: false, canApplyNow: false };
     }
 
-    // 1. Original backend hard conflicts (cross-symbol, header-vs-leg conflicts, date errors, mixed/non-standard mult, missing legs, qty conflict)
+    // 1. Original backend hard conflicts & V2.3.3 per-leg symbol identity verification
     const origConflicts = Array.isArray(lastOcrParsed.conflicts) ? lastOcrParsed.conflicts : [];
-    if (lastOcrParsed.cross_symbol_conflict) {
-      hardBlocks.push('原文包含跨標的合約腿，禁止合併為單一標的標準價差；請於原文修正或分拆後重新解析。');
+    const legSymsDistinct = Array.from(new Set(
+      ocrDraft.legs.map((l) => String(l.symbol || '').trim().toUpperCase()).filter(Boolean),
+    ));
+    const anySameLegConflict = ocrDraft.legs.some((l) => (l.explicit_symbols || []).length > 1);
+    if (lastOcrParsed.cross_symbol_conflict || legSymsDistinct.length > 1 || anySameLegConflict) {
+      hardBlocks.push('原文包含跨標的或同腿標的衝突，禁止合併為單一標的標準價差；請保留原文核對並修正後重新解析。');
     }
     if (origConflicts.length > 0) {
       origConflicts.forEach((c) => {
@@ -1261,6 +1292,7 @@ function initScreenshotAndOcr() {
       hardBlocks.push('缺少完整合約腿，無法套入。');
     } else {
       ocrDraft.legs.forEach((l, i) => {
+        if (!l.symbol) hardBlocks.push(`第 ${i + 1} 腿缺少有效標的代號。`);
         if (!l.strike || Number(l.strike) <= 0) hardBlocks.push(`第 ${i + 1} 腿行使價無效或留空。`);
         if (!l.expiry) hardBlocks.push(`第 ${i + 1} 腿到期日不可留空。`);
         if (!l.right) hardBlocks.push(`第 ${i + 1} 腿缺少 Call / Put。`);
@@ -1268,7 +1300,18 @@ function initScreenshotAndOcr() {
       });
     }
 
-    // 4. Compute exact source-vs-edit diffs (Issue 3)
+    // 4. Compute exact source-vs-edit diffs (V2.3.2 Issue 3 + V2.3.3 Issue 2 quote-unit gate & Issue 3 date-source notice)
+    const origRatioStr = ocrDraft.legs.map((l) => l.origPerSetRatio).join(':');
+    const curRatioStr = ocrDraft.legs.map((l) => l.per_set_ratio).join(':');
+    const origTotStr = ocrDraft.legs.map((l) => `${l.origTotalContracts} 張`).join(' / ');
+    const curTotStr = ocrDraft.legs.map((l) => `${Number(l.per_set_ratio || 1) * (Number.isInteger(setsNum) && setsNum > 0 ? setsNum : 0)} 張`).join(' / ');
+    const qtyInterpretationChanged = (ocrDraft.qtyMode !== ocrDraft.origQtyMode) || (curRatioStr !== origRatioStr);
+    if (qtyInterpretationChanged) {
+      const priceDesc = ocrDraft.average_price ? `$${ocrDraft.average_price}` : '（未填報價）';
+      diffs.push(
+        `張數解讀口徑已切換（${origRatioStr} × ${ocrDraft.origSets} 組 ＝ ${origTotStr} → ${curRatioStr} × ${ocrDraft.sets} 組 ＝ ${curTotStr}）：總張數／每組比例已變動，請確認原文報價 ${priceDesc} 適用於目前選擇之每組組合（${curRatioStr} 比例），勾選確認後方可套入。`
+      );
+    }
     if (ocrDraft.symbol !== ocrDraft.origSymbol) {
       diffs.push(`標的 Symbol：原文「${ocrDraft.origSymbol || '未識別'}」→ 核對值「${ocrDraft.symbol}」（套用至全部 ${ocrDraft.legs.length} 條腿）`);
     }
@@ -1290,8 +1333,9 @@ function initScreenshotAndOcr() {
         diffs.push(`第 1 腿 Buy / Sell：原文「${l0.origSide}」→ 核對值「${l0.side}」`);
       }
     }
-    if (String(ocrDraft.sets) !== String(ocrDraft.origSets)) {
-      diffs.push(`組數 Quantity：原文預設「${ocrDraft.origSets || '未填'}」→ 核對值「${ocrDraft.sets}」`);
+    if (!qtyInterpretationChanged && String(ocrDraft.sets) !== String(ocrDraft.origSets)) {
+      const priceDesc = ocrDraft.average_price ? `$${ocrDraft.average_price}` : '（未填報價）';
+      diffs.push(`組數 Quantity：原文預設「${ocrDraft.origSets || '未填'}」→ 核對值「${ocrDraft.sets}」（總張數 ${curTotStr}，請確認報價 ${priceDesc} 適用單位）`);
     }
     if (String(ocrDraft.average_price || '') !== String(ocrDraft.origAvg || '')) {
       diffs.push(`成交均價 Average Price：原文「${ocrDraft.origAvg || '未填'}」→ 核對值「${ocrDraft.average_price || '清空'}」`);
@@ -1303,9 +1347,14 @@ function initScreenshotAndOcr() {
       diffs.push(`合約乘數 Multiplier：原文「${ocrDraft.origMult || '未識別'}」→ 核對值「${curMult}」`);
     }
 
-    const needsConfirm = (hardBlocks.length === 0) && (diffs.length > 0 || ocrDraft.quantityOmitted || ocrDraft.ambiguousQuantity);
+    const needsConfirm = (hardBlocks.length === 0) && (
+      diffs.length > 0
+      || ocrDraft.quantityOmitted
+      || ocrDraft.ambiguousQuantity
+      || ocrDraft.requiresDateVerification
+    );
     const canApplyNow = (hardBlocks.length === 0) && (!needsConfirm || Boolean(ocrDraft.userConfirmed));
-    return { hardBlocks, diffs, needsConfirm, canApplyNow };
+    return { hardBlocks, diffs, needsConfirm, canApplyNow, qtyInterpretationChanged };
   };
 
   const renderOcrDraftUi = () => {
@@ -1313,7 +1362,7 @@ function initScreenshotAndOcr() {
     const incAlert = document.getElementById('ocrIncompleteAlert');
     if (!lastOcrParsed || !ocrDraft) return;
 
-    const { hardBlocks, diffs, needsConfirm, canApplyNow } = evaluateDraftState();
+    const { hardBlocks, diffs, needsConfirm, canApplyNow, qtyInterpretationChanged } = evaluateDraftState();
 
     // 1. Original backend warnings / conflicts banner
     if (incAlert) {
@@ -1330,27 +1379,30 @@ function initScreenshotAndOcr() {
       }
     }
 
-    // 2. Quantity interpretation box (每組比例 × 組數 ＝ 平倉總張數)
+    // 2. Single-source Quantity interpretation box (ONLY ONE active "目前選擇" summary, synced live on toggle!)
     if (qtyModeBox) {
       const interps = ocrDraft.interpretations || [];
       if (interps.length > 0 || ocrDraft.quantityOmitted) {
-        let qHtml = `<div><strong>📐 張數與組數拆解（每組比例 × 組數 ＝ 平倉總張數，每腿只乘一次）：</strong></div>`;
-        if (ocrDraft.qtyNote) {
-          qHtml += `<div class="muted-note" style="margin:4px 0;color:var(--text);">${esc(ocrDraft.qtyNote)}</div>`;
-        }
+        const liveSummary = computeLiveQtySummary();
+        let qHtml = `<div><strong>📐 張數與組數拆解（每組比例 × 組數 ＝ 平倉總張數，單一資料來源）：</strong></div>`;
+        qHtml += `<div id="ocrActiveQtySummary" style="margin:6px 0;padding:6px 8px;border-radius:6px;background:rgba(56,189,248,0.12);border:1px solid rgba(56,189,248,0.35);font-weight:600;color:var(--text);">${esc(liveSummary)}</div>`;
         if (interps.length > 1) {
-          qHtml += `<div style="display:flex;flex-direction:column;gap:4px;margin-top:6px;">` +
-            interps.map((it) => `
-              <label class="checkbox-row" style="font-size:12.5px;">
-                <input type="radio" name="ocrQtyModeRadio" value="${esc(it.mode)}" ${ocrDraft.qtyMode === it.mode ? 'checked' : ''} />
-                <span>${esc(it.label)}</span>
-              </label>
-            `).join('') + `</div>`;
+          qHtml += `<div class="muted-note" style="margin:4px 0;">以下兩個選項供對照，只會有一個「目前選擇」；切換口徑後上方摘要與下方逐腿預覽會同步更新：</div>`;
+          qHtml += `<div style="display:flex;flex-direction:column;gap:4px;margin-top:4px;">` +
+            interps.map((it) => {
+              const isSel = ocrDraft.qtyMode === it.mode;
+              return `
+                <label class="checkbox-row" style="font-size:12.5px;${isSel ? 'font-weight:700;color:var(--text);' : 'opacity:0.85;'}">
+                  <input type="radio" name="ocrQtyModeRadio" value="${esc(it.mode)}" ${isSel ? 'checked' : ''} />
+                  <span>${isSel ? '<span class="tag tag-info" style="margin-right:4px;">目前選擇</span>' : '<span class="tag tag-neutral" style="margin-right:4px;">對照選項</span>'}${esc(it.label)}</span>
+                </label>
+              `;
+            }).join('') + `</div>`;
         } else if (interps.length === 1) {
-          qHtml += `<div class="mono" style="margin-top:4px;">• ${esc(interps[0].label)}</div>`;
+          qHtml += `<div class="mono muted-note" style="margin-top:4px;">• ${esc(interps[0].label)}</div>`;
         }
         qtyModeBox.innerHTML = qHtml;
-        qtyModeBox.className = `alert-item ${ocrDraft.ambiguousQuantity || ocrDraft.quantityOmitted ? 'warn' : ''}`;
+        qtyModeBox.className = `alert-item ${ocrDraft.ambiguousQuantity || ocrDraft.quantityOmitted || qtyInterpretationChanged ? 'warn' : ''}`;
         qtyModeBox.classList.remove('hidden');
 
         qtyModeBox.querySelectorAll('input[name="ocrQtyModeRadio"]').forEach((radio) => {
@@ -1389,8 +1441,9 @@ function initScreenshotAndOcr() {
             if (l.side !== l.origSide) editedBadges.push(`方向 ${l.origSide}→${l.side}`);
             if (l.right !== l.origRight) editedBadges.push(`類型 ${l.origRight}→${l.right}`);
             if (l.symbol !== l.origSymbol) editedBadges.push(`標的 ${l.origSymbol || '?'}→${l.symbol}`);
+            if (String(l.per_set_ratio) !== String(l.origPerSetRatio)) editedBadges.push(`比例 ${l.origPerSetRatio}→${l.per_set_ratio}`);
             const multFlag = multConflictNow || (l.multiplier && l.multiplier !== '100');
-            const symFlag = Boolean(lastOcrParsed.cross_symbol_conflict);
+            const symFlag = Boolean(lastOcrParsed.cross_symbol_conflict) || (l.explicit_symbols || []).length > 1;
             const effMult = ocrDraft.multiplier || l.multiplier || '?';
             const totCts = (typeof effSets === 'number') ? Number(l.per_set_ratio || 1) * effSets : '?';
             return `
@@ -1410,21 +1463,28 @@ function initScreenshotAndOcr() {
         : '<div class="alert-item danger">未能解析出任何完整期權腿，請檢查文字格式。</div>';
     }
 
-    // 4. Edit diff / hard block alert + confirmation checkbox
+    // 4. Edit diff / date-source verification / hard block alert + confirmation checkbox
     if (editDiffAlert) {
       const editOnlyHardBlocks = hardBlocks.filter((m) => !(lastOcrParsed.incomplete_warning || '').includes(m));
+      const notices = [];
+      if (ocrDraft.requiresDateVerification && ocrDraft.headerDateNote) {
+        notices.push(`📅 日期來源核實：${ocrDraft.headerDateNote}`);
+      }
+      if (diffs.length > 0) {
+        diffs.forEach((dTxt) => notices.push(`• ${dTxt}`));
+      }
+      if (ocrDraft.quantityOmitted || ocrDraft.ambiguousQuantity) {
+        notices.push(`• 原文省略 Quantity 行；目前按核對值 ${ocrDraft.sets || '?'} 組計算（絕不沿用模擬器上次組數）。`);
+      }
+
       if (editOnlyHardBlocks.length > 0) {
         editDiffAlert.className = 'alert-item danger';
         editDiffAlert.innerHTML = editOnlyHardBlocks.map((m) => `<div>🛑 ${esc(m)}</div>`).join('');
         editDiffAlert.classList.remove('hidden');
-      } else if (diffs.length > 0) {
+      } else if (notices.length > 0) {
         editDiffAlert.className = 'alert-item warn';
-        editDiffAlert.innerHTML = `<div><strong>⚠️ 核對欄位與原文存在以下差異（須勾選確認先可套入）：</strong></div>` +
-          diffs.map((dTxt) => `<div>• ${esc(dTxt)}</div>`).join('');
-        editDiffAlert.classList.remove('hidden');
-      } else if (ocrDraft.quantityOmitted || ocrDraft.ambiguousQuantity) {
-        editDiffAlert.className = 'alert-item warn';
-        editDiffAlert.innerHTML = `<div>⚠️ 原文省略 Quantity 行；目前按核對值 <strong>${esc(ocrDraft.sets || '?')} 組</strong> 計算（絕不沿用模擬器上次組數），請勾選下方確認方塊再套入。</div>`;
+        editDiffAlert.innerHTML = `<div><strong>⚠️ 請核實以下項目後勾選確認先可套入：</strong></div>` +
+          notices.map((nTxt) => `<div>${esc(nTxt)}</div>`).join('');
         editDiffAlert.classList.remove('hidden');
       } else {
         editDiffAlert.innerHTML = '';
@@ -1435,9 +1495,16 @@ function initScreenshotAndOcr() {
     if (confirmBox) {
       confirmBox.classList.toggle('hidden', !needsConfirm);
       if (confirmLabel && needsConfirm) {
-        confirmLabel.textContent = diffs.length > 0
-          ? '我已核對上述修改與原文差異，確認以核對後數值套入模擬器（再改任何欄位會即時撤銷此確認）'
-          : `我已核實原文省略 Quantity，確認以 ${ocrDraft.sets} 組（每組比例 × 組數 ＝ 平倉總張數）套入模擬器`;
+        if (qtyInterpretationChanged) {
+          const priceDesc = ocrDraft.average_price ? `$${ocrDraft.average_price}` : '所填報價';
+          confirmLabel.textContent = `我已核實切換後之張數口徑（每組 ${ocrDraft.legs.map((l) => l.per_set_ratio).join(':')} × ${ocrDraft.sets} 組），並確認報價 ${priceDesc} 適用於目前選擇之組合單位（再改任何欄位會即時撤銷確認）`;
+        } else if (diffs.length > 0) {
+          confirmLabel.textContent = '我已核對上述修改與原文差異，確認以核對後數值套入模擬器（再改任何欄位會即時撤銷此確認）';
+        } else if (ocrDraft.requiresDateVerification) {
+          confirmLabel.textContent = `我已核實到期日 ${ocrDraft.expiry} 來自逐腿明細（標題無年份）及組數 ${ocrDraft.sets} 組，確認套入模擬器`;
+        } else {
+          confirmLabel.textContent = `我已核實原文省略 Quantity，確認以 ${ocrDraft.sets} 組（每組比例 × 組數 ＝ 平倉總張數）套入模擬器`;
+        }
       }
     }
     if (applyBtn) {

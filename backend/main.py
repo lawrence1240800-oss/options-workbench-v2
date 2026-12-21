@@ -137,6 +137,9 @@ async def workspace_isolation_middleware(request: Request, call_next):
             max_age=60 * 60 * 24 * 365,
             path="/",
         )
+    req_path = request.url.path or ""
+    if req_path == "/" or req_path.startswith("/static/"):
+        response.headers["Cache-Control"] = "no-cache, must-revalidate"
     return response
 
 

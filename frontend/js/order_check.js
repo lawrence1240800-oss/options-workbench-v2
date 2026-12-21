@@ -1180,6 +1180,7 @@ function initScreenshotAndOcr() {
       origSpecMults: Array.from(new Set(origSpecMults)),
       qtyMode: qm.default_mode || 'TOTAL_CONTRACTS',
       origQtyMode: qm.default_mode || 'TOTAL_CONTRACTS',
+      qtyModeEverToggled: false,
       sets: qm.sets || f.quantity || '',
       origSets: qm.sets || f.quantity || '',
       rawQtyField: f.quantity || '',
@@ -1311,6 +1312,11 @@ function initScreenshotAndOcr() {
       diffs.push(
         `張數解讀口徑已切換（${origRatioStr} × ${ocrDraft.origSets} 組 ＝ ${origTotStr} → ${curRatioStr} × ${ocrDraft.sets} 組 ＝ ${curTotStr}）：總張數／每組比例已變動，請確認原文報價 ${priceDesc} 適用於目前選擇之每組組合（${curRatioStr} 比例），勾選確認後方可套入。`
       );
+    } else if (ocrDraft.qtyModeEverToggled) {
+      const priceDesc = ocrDraft.average_price ? `$${ocrDraft.average_price}` : '（未填報價）';
+      diffs.push(
+        `你曾切換張數口徑，目前已切回【逐腿數字＝實際總張數】（${curRatioStr} × ${ocrDraft.sets} 組 ＝ ${curTotStr}）：請重新核實張數與報價 ${priceDesc} 適用單位並勾選確認後再套入。`
+      );
     }
     if (ocrDraft.symbol !== ocrDraft.origSymbol) {
       diffs.push(`標的 Symbol：原文「${ocrDraft.origSymbol || '未識別'}」→ 核對值「${ocrDraft.symbol}」（套用至全部 ${ocrDraft.legs.length} 條腿）`);
@@ -1411,6 +1417,7 @@ function initScreenshotAndOcr() {
             const chosen = (ocrDraft.interpretations || []).find((it) => it.mode === radio.value);
             if (!chosen) return;
             ocrDraft.qtyMode = chosen.mode;
+            ocrDraft.qtyModeEverToggled = true;
             ocrDraft.sets = String(chosen.sets);
             ocrDraft.legs.forEach((l, idx) => {
               l.per_set_ratio = String(chosen.per_set_ratios[idx] || '1');

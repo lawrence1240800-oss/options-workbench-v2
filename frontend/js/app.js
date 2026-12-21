@@ -1,5 +1,5 @@
-import { api, closeModal, downloadTextFile, esc, fmtUsd, openModal, pnlClass, showToast } from './api.js?v=2.3.3';
-import { clearOrderCheckVerification, getDefaultExpiryNy, initOrderCheck, loadStrategyIntoOrderCheck, runOrderCheck } from './order_check.js?v=2.3.3';
+import { api, closeModal, downloadTextFile, esc, fmtUsd, openModal, pnlClass, showToast } from './api.js?v=2.3.4';
+import { clearOrderCheckVerification, getDefaultExpiryNy, initOrderCheck, loadStrategyIntoOrderCheck, runOrderCheck } from './order_check.js?v=2.3.4';
 
 const LOCAL_AUTOSAVE_KEY = 'wb_local_autosave_v2_1';
 
@@ -111,7 +111,7 @@ function bindNavigation() {
 }
 
 function openMoreMenuModal() {
-  const ver = state.health?.version || '2.3.3';
+  const ver = state.health?.version || '2.3.4';
   openModal(`更多功能（V${ver}）`, `
     <div style="display:flex;flex-direction:column;gap:10px;">
       <button type="button" class="btn btn-secondary" data-go-tab="strategies">📚 策略選擇庫（S01–S14 &amp; 課堂規則）</button>
@@ -180,7 +180,7 @@ function bindGlobalControls() {
 async function refreshHealth() {
   const h = await api('/api/health');
   state.health = h;
-  const ver = h.version || '2.3.3';
+  const ver = h.version || '2.3.4';
   document.title = `Lawrence 期權策略工作台 V${ver}`;
   document.querySelectorAll('.js-app-version').forEach((el) => {
     el.textContent = `V${ver}`;

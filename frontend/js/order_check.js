@@ -1,5 +1,5 @@
-import { api, esc, fmtUsd, openModal, pnlClass, showToast } from './api.js?v=2.3.3';
-import { renderPayoffChart } from './charts.js?v=2.3.3';
+import { api, esc, fmtUsd, openModal, pnlClass, showToast } from './api.js?v=2.3.4';
+import { renderPayoffChart } from './charts.js?v=2.3.4';
 
 let defaultExpiryNy = '2027-01-15';
 let defaultFarExpiryNy = '2028-01-21';
@@ -21,6 +21,9 @@ let ocrParseGen = 0;
 let ocrAbortCtrl = null;
 let ocrImageSig = '';
 let ocrMaskApplied = false;
+let ocrResultSuspended = false;
+let ocrSuspendedReason = '';
+let cancelOcrImportFn = null;
 
 const FIELD_HELP = {
   intent: {
@@ -333,6 +336,8 @@ export function initOrderCheck(strategies, onSendToTrade, healthInfo = null, get
 
   // BUG 01 Reproduction Preset (Bull Put intent + Bear Put legs + Net Credit $2 -> RED BLOCK!)
   document.getElementById('btnPresetBug01').addEventListener('click', () => {
+    ocrResultSuspended = false;
+    ocrSuspendedReason = '';
     legsEditorGen += 1;
     if (document.activeElement && document.activeElement.closest && document.activeElement.closest('#ocLegsList')) {
       document.activeElement.blur();
@@ -418,7 +423,43 @@ export function loadStrategyIntoOrderCheck(strategyId) {
     multiplier: l.multiplier || (l.asset_class === 'STOCK' ? '1' : '100'),
   }));
   renderLegsEditor();
+  ocrResultSuspended = false;
+  ocrSuspendedReason = '';
   markDirtyAndSchedule(true);
+}
+
+function suspendPreviousResultForOcr(reason = '新預覽待核對或已被阻擋') {
+  ocrResultSuspended = true;
+  ocrSuspendedReason = reason;
+  ocReqSeq += 1;
+  clearTimeout(ocDebounceTimer);
+  if (ocAbortCtrl) {
+    try { ocAbortCtrl.abort(); } catch (_) {}
+    ocAbortCtrl = null;
+  }
+  const sendBtn = document.getElementById('btnSendToTrade');
+  if (sendBtn) sendBtn.disabled = true;
+  const chartWrap = document.getElementById('payoffChartWrap');
+  if (chartWrap) chartWrap.classList.add('hidden');
+  clearPayoffCanvas('新資料未套入，已暫停顯示上一單結果');
+  const out = document.getElementById('ocResultArea');
+  if (out) {
+    out.innerHTML = `
+      <div class="pos-card" id="ocOcrSuspendedCard" data-ocr-suspended="true" style="border-color: var(--warn);">
+        <div class="pos-top">
+          <div><span class="tag tag-warn">已暫停顯示上一單</span> <strong>⏸️ 新資料未套入，已暫停顯示上一單結果</strong></div>
+        </div>
+        <p style="margin:8px 0;font-weight:600;">${esc(reason)}</p>
+        <p class="muted-note">原模擬器草稿已安全保留且未寫入任何交易；為免誤將上一單（或預設範例）嘅綠燈、風險金額、止賺表及盈虧圖當成新匯入內容，系統已收起舊結果並停用入帳按鈕。</p>
+        <div class="btn-row" style="margin-top:10px;">
+          <button type="button" class="btn btn-secondary" id="btnResumePrevFromResult">取消匯入，返回上一單</button>
+        </div>
+      </div>
+    `;
+    document.getElementById('btnResumePrevFromResult')?.addEventListener('click', () => {
+      if (typeof cancelOcrImportFn === 'function') cancelOcrImportFn();
+    });
+  }
 }
 
 function clearPayoffCanvas(msg = '資料已修改，正在重新計算…') {
@@ -434,6 +475,7 @@ function clearPayoffCanvas(msg = '資料已修改，正在重新計算…') {
 }
 
 function markDirtyAndSchedule(immediate = false) {
+  if (ocrResultSuspended) return;
   const seq = ++ocReqSeq;
   if (ocAbortCtrl) {
     try { ocAbortCtrl.abort(); } catch (_) {}
@@ -695,6 +737,7 @@ function renderSafetyBanner(safety) {
 }
 
 export async function runOrderCheck(seq = ocReqSeq) {
+  if (ocrResultSuspended) return;
   const out = document.getElementById('ocResultArea');
   const chartWrap = document.getElementById('payoffChartWrap');
   const sendBtn = document.getElementById('btnSendToTrade');
@@ -705,7 +748,7 @@ export async function runOrderCheck(seq = ocReqSeq) {
     ocAbortCtrl = new AbortController();
     const payload = collectOrderCheckPayload();
     const res = await api('/api/order-check', { method: 'POST', body: payload, signal: ocAbortCtrl.signal });
-    if (seq !== ocReqSeq) return; // Discard stale async response!
+    if (seq !== ocReqSeq || ocrResultSuspended) return; // Discard stale or suspended async response!
 
     applyValidationHighlights(res.validation_errors || []);
 
@@ -1519,13 +1562,46 @@ function initScreenshotAndOcr() {
     }
   };
 
-  const invalidateOcrPreview = (reason = '輸入已修改') => {
+  const cancelOcrImportAndRestorePrevious = () => {
+    ocrParseGen += 1;
+    if (ocrAbortCtrl) {
+      try { ocrAbortCtrl.abort(); } catch (_) {}
+      ocrAbortCtrl = null;
+    }
+    lastOcrParsed = null;
+    ocrDraft = null;
+    if (ocrTextEl) ocrTextEl.value = '';
+    if (applyBtn) applyBtn.disabled = true;
+    if (confirmCb) confirmCb.checked = false;
+    if (confirmBox) confirmBox.classList.add('hidden');
+    if (editDiffAlert) { editDiffAlert.innerHTML = ''; editDiffAlert.classList.add('hidden'); }
+    if (qtyModeBox) { qtyModeBox.innerHTML = ''; qtyModeBox.classList.add('hidden'); }
+    ['ocrSym', 'ocrExp', 'ocrStrike', 'ocrRight', 'ocrSide', 'ocrQty', 'ocrAvg', 'ocrBidAsk', 'ocrNetType', 'ocrMult'].forEach((id) => {
+      const el = document.getElementById(id);
+      if (el) el.value = '';
+    });
+    const legsBox = document.getElementById('ocrLegsPreview');
+    if (legsBox) legsBox.innerHTML = '';
+    const incAlert = document.getElementById('ocrIncompleteAlert');
+    if (incAlert) { incAlert.textContent = ''; incAlert.classList.add('hidden'); }
+    document.getElementById('ssVerifyBox')?.classList.add('hidden');
+
+    ocrResultSuspended = false;
+    ocrSuspendedReason = '';
+    markDirtyAndSchedule(true);
+    showToast('已取消匯入並恢復上一單模擬結果（未寫入任何交易）');
+  };
+  cancelOcrImportFn = cancelOcrImportAndRestorePrevious;
+  document.getElementById('btnCancelOcrImport')?.addEventListener('click', cancelOcrImportAndRestorePrevious);
+
+  const invalidateOcrPreview = (reason = '輸入已修改', opts = {}) => {
     ocrParseGen += 1;
     if (ocrAbortCtrl) {
       try { ocrAbortCtrl.abort(); } catch (_) {}
       ocrAbortCtrl = null;
     }
     const hadPreview = Boolean(lastOcrParsed) || !document.getElementById('ssVerifyBox')?.classList.contains('hidden');
+    const hasRawText = Boolean((ocrTextEl?.value || '').trim());
     lastOcrParsed = null;
     ocrDraft = null;
     if (applyBtn) applyBtn.disabled = true;
@@ -1544,6 +1620,9 @@ function initScreenshotAndOcr() {
     if (incAlert && hadPreview) {
       incAlert.textContent = `⏳ ${reason}：舊預覽已即時作廢，請重新按「本機解析至核對畫面」再逐腿確認。`;
       incAlert.classList.remove('hidden');
+    }
+    if (!opts.skipSuspend && (hasRawText || hadPreview || ocrResultSuspended)) {
+      suspendPreviousResultForOcr(`${reason}：新資料尚未解析套入，已暫停顯示上一單結果（可按「取消匯入，返回上一單」恢復）`);
     }
   };
 
@@ -1684,6 +1763,7 @@ function initScreenshotAndOcr() {
     }
     ocrAbortCtrl = new AbortController();
     if (applyBtn) applyBtn.disabled = true;
+    suspendPreviousResultForOcr('正在本機解析新截圖文字，尚未套入模擬器');
 
     try {
       const res = await api('/api/ocr/parse-text', {
@@ -1695,7 +1775,7 @@ function initScreenshotAndOcr() {
           is_after_hours: afterHoursEl.checked,
         },
       });
-      // Issue C: Reject slow/stale async response if input or generation changed in the meantime!
+      // Issue C & R4: Reject slow/stale async response if input or generation changed in the meantime!
       if (reqGen !== ocrParseGen || currentOcrInputSig() !== reqSig) return;
 
       lastOcrParsed = { ...res, _gen: reqGen, _sig: reqSig };
@@ -1720,12 +1800,18 @@ function initScreenshotAndOcr() {
       renderOcrDraftUi();
       document.getElementById('ssVerifyBox').classList.remove('hidden');
       const { hardBlocks } = evaluateDraftState();
+      suspendPreviousResultForOcr(
+        hardBlocks.length > 0
+          ? '新預覽已被阻擋（存在跨標的、乘數、日期或標題衝突），原草稿未修改'
+          : '新預覽待核對確認，尚未套入模擬器（核對並按「套入完整組合至模擬器」後先顯示新結果）',
+      );
       showToast(hardBlocks.length === 0
         ? `本機解析完成（共 ${ocrDraft.legs.length} 條腿）！請核對「每組比例 × 組數 ＝ 平倉總張數」後再套入`
         : '偵測到跨標的、標題衝突、日期錯誤或乘數衝突，已阻止套入，請檢查紅字提示', hardBlocks.length > 0);
     } catch (err) {
       if (err && err.name === 'AbortError') return;
       if (reqGen !== ocrParseGen) return;
+      suspendPreviousResultForOcr(`解析失敗（${err.message}），原草稿未修改`);
       showToast(err.message, true);
     }
   });
@@ -1753,6 +1839,7 @@ function initScreenshotAndOcr() {
     if (custPctEl) custPctEl.value = '';
 
     const sym = ocrDraft.symbol;
+    const appliedAvg = ocrDraft.average_price;
     const effSets = String(ocrDraft.sets);
     const effMult = String(ocrDraft.multiplier || '100');
 
@@ -1794,8 +1881,16 @@ function initScreenshotAndOcr() {
       multiplier: effMult,
     }));
 
+    // R3: Only clear suspension and render new result once Apply succeeds!
+    ocrResultSuspended = false;
+    ocrSuspendedReason = '';
+    lastOcrParsed = null;
+    ocrDraft = null;
+    if (applyBtn) applyBtn.disabled = true;
+    document.getElementById('ssVerifyBox')?.classList.add('hidden');
+
     renderLegsEditor();
     markDirtyAndSchedule(true);
-    showToast(`已由 OCR 核對畫面套入 ${ocLegs.length} 條腿（${effSets} 組，乘數 ${effMult}）至模擬器${ocrDraft.average_price ? '' : '（未有成交價，請手動輸入實際淨價）'}`);
+    showToast(`已由 OCR 核對畫面套入 ${ocLegs.length} 條腿（${effSets} 組，乘數 ${effMult}）至模擬器${appliedAvg ? '' : '（未有成交價，請手動輸入實際淨價）'}`);
   });
 }

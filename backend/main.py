@@ -81,12 +81,12 @@ from .strategies import (
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 FRONTEND_DIR = PROJECT_ROOT / "frontend"
-APP_VERSION = "2.3.2"
+APP_VERSION = "2.3.3"
 WORKSPACE_COOKIE = "wb_workspace_id"
 CURRENT_WORKSPACE_ID: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("CURRENT_WORKSPACE_ID", default=None)
 
 app = FastAPI(
-    title="Lawrence 期權策略工作台 V2.3.2",
+    title="Lawrence 期權策略工作台 V2.3.3",
     version=APP_VERSION,
 )
 
@@ -391,7 +391,7 @@ def health():
     return {
         "status": "ok",
         "version": APP_VERSION,
-        "app": "Lawrence 期權策略工作台 V2.3.2",
+        "app": "Lawrence 期權策略工作台 V2.3.3",
         "times": format_dual_times(now),
         "today_ny": today_ny,
         "default_expiry_ny": default_future_expiry_ny(32, today_ny),
@@ -1290,17 +1290,32 @@ def _validate_calendar_date(yr: int, mo: int, dy: int) -> Optional[str]:
     return None
 
 
-def _parse_ocr_date_detailed(segment: str) -> Dict[str, Optional[str]]:
-    """Issue B: Strict broker date parser with normalization, calendar validation & ambiguity detection.
+def _mask_ocr_slash_strikes(text_u: str) -> str:
+    """V2.3.3 Issue 3: Mask slash-separated spread strikes (e.g. 155/145, 90/95/105/110) before date parsing
+    so date regexes NEVER bleed across into the strike column (e.g. 'DEC31 155/145' -> 'DEC31 155'),
+    while preserving 3-part numeric dates like 12/31/26 or 04/05/26."""
+    def _repl(m: re.Match) -> str:
+        tok = m.group(0)
+        if re.fullmatch(r"\d{1,2}/\d{1,2}/\d{2,4}", tok):
+            return tok
+        return " " * len(tok)
+
+    return re.sub(r"(?<!/)\b\d+(?:\.\d+)?(?:/\d+(?:\.\d+)?){1,3}\b(?!/)", _repl, text_u)
+
+
+def _parse_ocr_date_detailed(segment: str) -> Dict[str, Any]:
+    """Issue B & V2.3.3 Issue 3: Strict broker date parser with normalization, calendar validation & ambiguity detection.
+    - Masks slash-strikes (155/145) FIRST so strikes are NEVER misread as years ('DEC31 155').
     - Handles straight & curly apostrophes (Dec31'26, Dec31’26, Dec31‘26, Dec 31, 2026 -> 2026-12-31).
-    - Rejects impossible calendar dates (e.g. Feb30'26 -> date_error).
-    - Rejects ambiguous numeric dates (e.g. 04/05/26 -> date_error).
-    - Never misparses 'Sell 1 Dec31'26' as '1 Dec 31' (2031-12-01)!
+    - Detects month+day without year (e.g. 'Dec31') cleanly without guessing a year, while still rejecting impossible
+      month+day tokens like 'Feb30'.
+    - Rejects impossible calendar dates (e.g. Feb30'26 -> date_error) and ambiguous numeric dates (04/05/26).
+    - Never misparses 'Sell 1 Dec31'26' as '1 Dec 31' (2031-12-01) or 'Dec31 50 Put' as year 2050!
     """
     s = _normalize_ocr_text(segment).strip()
     if not s:
-        return {"date": None, "error": None}
-    u = s.upper()
+        return {"date": None, "month_day": None, "error": None}
+    u = _mask_ocr_slash_strikes(s.upper())
 
     # 1. ISO YYYY-MM-DD or YYYY/MM/DD
     m = re.search(r"\b(20\d{2})[-/](\d{1,2})[-/](\d{1,2})\b", u)
@@ -1308,12 +1323,13 @@ def _parse_ocr_date_detailed(segment: str) -> Dict[str, Optional[str]]:
         yr, mo, dy = int(m.group(1)), int(m.group(2)), int(m.group(3))
         iso = _validate_calendar_date(yr, mo, dy)
         if iso:
-            return {"date": iso, "error": None}
-        return {"date": None, "error": f"偵測到不可能日期（{m.group(0)}），已阻止套入，請人工核對到期日。"}
+            return {"date": iso, "month_day": None, "error": None}
+        return {"date": None, "month_day": None, "error": f"偵測到不可能日期（{m.group(0)}），已阻止套入，請人工核對到期日。"}
 
     # 2. Month-Day-Year: Dec31'26, Dec 31 '26, Dec 31, 2026, DEC 31 26
+    # Year MUST be 4-digit 20xx or 2-digit yy (NEVER 3-digit strike like 155, and NEVER followed by PUT/CALL/slash/decimal!)
     m = re.search(
-        r"\b(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)\s*(\d{1,2})(?:\s*,?\s*'|\s*,\s*|\s+)(\d{2,4})\b",
+        r"\b(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)\s*(\d{1,2})(?:\s*,?\s*'|\s*,\s*|\s+)(20\d{2}|\d{2})\b(?!\s*(?:PUT|CALL|P\b|C\b)|/|\.\d)",
         u,
     )
     if m:
@@ -1323,12 +1339,12 @@ def _parse_ocr_date_detailed(segment: str) -> Dict[str, Optional[str]]:
         yr = int(f"20{yr_s}") if len(yr_s) == 2 else int(yr_s)
         iso = _validate_calendar_date(yr, mo, dy)
         if iso:
-            return {"date": iso, "error": None}
-        return {"date": None, "error": f"偵測到不可能日期（{m.group(0)}），已阻止套入，請人工核對到期日。"}
+            return {"date": iso, "month_day": None, "error": None}
+        return {"date": None, "month_day": None, "error": f"偵測到不可能日期（{m.group(0)}），已阻止套入，請人工核對到期日。"}
 
     # 3. Day-Month-Year: 31Dec26, 31 Dec '26, 31Dec2026 (MUST NOT follow SELL/BUY qty like 'Sell 1 Dec31')
     m = re.search(
-        r"(?<!\bSELL\s)(?<!\bBUY\s)\b(\d{1,2})\s*(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)\s*'?(\d{2,4})\b",
+        r"(?<!\bSELL\s)(?<!\bBUY\s)\b(\d{1,2})\s*(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)\s*'?(20\d{2}|\d{2})\b(?!\s*(?:PUT|CALL|P\b|C\b)|/|\.\d)",
         u,
     )
     if m:
@@ -1338,8 +1354,8 @@ def _parse_ocr_date_detailed(segment: str) -> Dict[str, Optional[str]]:
         yr = int(f"20{yr_s}") if len(yr_s) == 2 else int(yr_s)
         iso = _validate_calendar_date(yr, mo, dy)
         if iso:
-            return {"date": iso, "error": None}
-        return {"date": None, "error": f"偵測到不可能日期（{m.group(0)}），已阻止套入，請人工核對到期日。"}
+            return {"date": iso, "month_day": None, "error": None}
+        return {"date": None, "month_day": None, "error": f"偵測到不可能日期（{m.group(0)}），已阻止套入，請人工核對到期日。"}
 
     # 4. Numeric slash date MM/DD/YY or DD/MM/YY -> reject ambiguous (both <= 12) and validate calendar!
     m = re.search(r"\b(\d{1,2})/(\d{1,2})/(\d{2,4})\b", u)
@@ -1348,19 +1364,36 @@ def _parse_ocr_date_detailed(segment: str) -> Dict[str, Optional[str]]:
         yr_s = m.group(3)
         yr = int(f"20{yr_s}") if len(yr_s) == 2 else int(yr_s)
         if 1 <= a <= 12 and 1 <= b <= 12 and a != b:
-            return {"date": None, "error": f"偵測到有歧義的數字日期（{m.group(0)}，無法分辨月/日還是日/月），已阻止套入，請改用 YYYY-MM-DD 或明確月份英文。"}
+            return {"date": None, "month_day": None, "error": f"偵測到有歧義的數字日期（{m.group(0)}，無法分辨月/日還是日/月），已阻止套入，請改用 YYYY-MM-DD 或明確月份英文。"}
         if 1 <= a <= 12 and 13 <= b <= 31:
             iso = _validate_calendar_date(yr, a, b)
-            return {"date": iso, "error": None if iso else f"偵測到不可能日期（{m.group(0)}），已阻止套入。"}
+            return {"date": iso, "month_day": None, "error": None if iso else f"偵測到不可能日期（{m.group(0)}），已阻止套入。"}
         if 13 <= a <= 31 and 1 <= b <= 12:
             iso = _validate_calendar_date(yr, b, a)
-            return {"date": iso, "error": None if iso else f"偵測到不可能日期（{m.group(0)}），已阻止套入。"}
+            return {"date": iso, "month_day": None, "error": None if iso else f"偵測到不可能日期（{m.group(0)}），已阻止套入。"}
         if a == b and 1 <= a <= 12:
             iso = _validate_calendar_date(yr, a, b)
-            return {"date": iso, "error": None if iso else f"偵測到不可能日期（{m.group(0)}），已阻止套入。"}
-        return {"date": None, "error": f"偵測到不可能日期（{m.group(0)}），已阻止套入，請人工核對到期日。"}
+            return {"date": iso, "month_day": None, "error": None if iso else f"偵測到不可能日期（{m.group(0)}），已阻止套入。"}
+        return {"date": None, "month_day": None, "error": f"偵測到不可能日期（{m.group(0)}），已阻止套入，請人工核對到期日。"}
 
-    return {"date": None, "error": None}
+    # 5. Month-Day WITHOUT year (e.g. 'Dec31', 'Dec 31') — NEVER guess year; validate calendar day (e.g. reject Feb30)!
+    m_md = re.search(r"\b(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)\s*(\d{1,2})\b", u)
+    if m_md:
+        mo = int(_OCR_MON_MAP[m_md.group(1)])
+        dy = int(m_md.group(2))
+        if _validate_calendar_date(2024, mo, dy) is None:
+            return {"date": None, "month_day": None, "error": f"偵測到不可能日期（{m_md.group(0)}），已阻止套入，請人工核對到期日。"}
+        return {"date": None, "month_day": {"month": mo, "day": dy, "raw": m_md.group(0)}, "error": None}
+
+    m_dm = re.search(r"(?<!\bSELL\s)(?<!\bBUY\s)\b(\d{1,2})\s*(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)\b", u)
+    if m_dm:
+        dy = int(m_dm.group(1))
+        mo = int(_OCR_MON_MAP[m_dm.group(2)])
+        if _validate_calendar_date(2024, mo, dy) is None:
+            return {"date": None, "month_day": None, "error": f"偵測到不可能日期（{m_dm.group(0)}），已阻止套入，請人工核對到期日。"}
+        return {"date": None, "month_day": {"month": mo, "day": dy, "raw": m_dm.group(0)}, "error": None}
+
+    return {"date": None, "month_day": None, "error": None}
 
 
 def _parse_ocr_date(segment: str) -> Optional[str]:
@@ -1369,12 +1402,13 @@ def _parse_ocr_date(segment: str) -> Optional[str]:
 
 @app.post("/api/ocr/parse-text")
 def api_ocr_parse_text(req: OcrTextParseReq):
-    """Local-only IBKR / Futu screenshot text parser (V2.3.2 Issues 1, 2 & 3).
+    """Local-only IBKR / Futu screenshot text parser (V2.3.3 Issues 1, 2 & 3).
     - Normalizes straight & curly apostrophes (Dec31’26 / Dec31'26 -> 2026-12-31).
-    - Parses explicit per-leg symbols and blocks cross-symbol combos (e.g. NVDA + QQQ).
-    - Cross-checks header strikes, header expiry, and header strategy against every leg line with 1-based line numbers.
-    - Distinguishes raw per-leg count, per-set ratio, and sets (`quantity_model`), preventing double-multiplication
-      and preserving legitimate 2:1 ratios while flagging omitted/conflicting/ambiguous quantities.
+    - Extracts ALL explicit per-leg symbols anywhere on the leg line (Symbol: XXX, trailing, between Put and (100),
+      before date, line-start), excludes exchanges/keywords, detects same-leg & cross-leg symbol conflicts.
+    - Masks slash-strikes (155/145) before date parsing; handles yearless headers ('Dec31') cleanly when all legs share
+      a valid matching date (`INFERRED_FROM_UNIFORM_LEGS` + `requires_date_verification=True`), never guessing years.
+    - Distinguishes raw per-leg count, per-set ratio, and sets (`quantity_model`), attaching per-mode synced summaries.
     - Blocks apply on missing legs, date errors, mixed/non-standard multipliers, cross-symbol or header-vs-leg conflicts.
     - NEVER treats Bid, Ask, Last, or order/limit price as executed fill price (`average_price`).
     """
@@ -1391,13 +1425,21 @@ def api_ocr_parse_text(req: OcrTextParseReq):
         if ln.strip()
     ]
 
+    exchange_words = {
+        "SMART", "CBOE", "OPRA", "ISE", "PHLX", "ARCA", "NYSE", "NASDAQ", "NSDQ", "AMEX",
+        "BATS", "BOX", "MIAX", "MEMX", "PEARL", "EMLD", "GEMINI", "MERCURY", "EDGX", "CME",
+        "CBOT", "ICE", "BZX", "C2", "NOM", "MPRL", "SAPPHIRE",
+    }
     stop_words = {
         "BUY", "SELL", "BTO", "STO", "BTC", "STC", "LONG", "SHORT", "PUT", "CALL", "P", "C",
         "BID", "ASK", "LAST", "AVG", "FILL", "NET", "CREDIT", "DEBIT", "QTY", "QUANTITY",
         "BULL", "BEAR", "IRON", "CONDOR", "BUTTERFLY", "SPREAD", "VERTICAL", "ACCOUNT",
         "LIMIT", "ORDER", "MULT", "MULTIPLIER", "DIAGONAL", "CALENDAR", "STRADDLE", "STRANGLE",
-        "COLLAR", "PRICE", "AVERAGE", "EXECUTED", "SHARES", "STOCK", "OPTION", "COMBO",
+        "COLLAR", "PRICE", "AVERAGE", "EXECUTED", "SHARES", "STOCK", "OPTION", "OPTIONS",
+        "COMBO", "LEG", "LEGS", "SYMBOL", "TICKER", "UNDERLYING", "USD", "HKD", "CNY",
+        "EUR", "GBP", "DAY", "GTC", "LMT", "MKT", "OPEN", "CLOSE", "TO", "AT", "FOR",
         *_OCR_MON_MAP.keys(),
+        *exchange_words,
     }
 
     sym_pattern = re.compile(
@@ -1414,26 +1456,41 @@ def api_ocr_parse_text(req: OcrTextParseReq):
             and not re.search(r"\b\d{1,2}/\d{1,2}/\d{2,4}\b", ln)
         )
 
-    def _extract_explicit_leg_symbol(ln: str, m_leg: re.Match) -> Optional[str]:
-        # 1) Token immediately after action [+ qty], e.g. "Buy 1 QQQ Dec31'26 145 Put"
-        rest = (m_leg.group("rest") or "").strip()
-        if rest:
-            first_tok = rest.split()[0]
-            if re.fullmatch(r"[A-Za-z]{1,5}", first_tok) and first_tok.upper() not in stop_words:
-                return first_tok.upper()
-        # 2) Token immediately before action on the same line, e.g. "QQQ Buy 1 Dec31'26 145 Put"
-        prefix = ln[: m_leg.start()].strip()
-        if prefix:
-            last_tok = prefix.split()[-1]
-            if re.fullmatch(r"[A-Za-z]{1,5}", last_tok) and last_tok.upper() not in stop_words:
-                return last_tok.upper()
-        return None
+    def _extract_explicit_leg_symbols(ln: str) -> List[str]:
+        """V2.3.3 Issue 1: Extract ALL explicit ticker symbols anywhere on a leg line.
+        1) Explicit labeled fields first: Symbol: QQQ / Ticker: QQQ / Underlying: QQQ / 標的: QQQ.
+        2) All remaining bare alphabetic candidate tokens anywhere on the line (line start, before date,
+           between Put/Call and (100), trailing after (100)), filtering out stopwords, months, and exchanges.
+        Returns ordered list of unique uppercase tickers found on this line (>1 means same-leg conflict!).
+        """
+        found: List[str] = []
+        labeled_re = re.compile(
+            r"(?:SYMBOL|TICKER|UNDERLYING|標的|代號)\s*[:=]\s*([A-Za-z]{1,5}(?:\.[A-Za-z])?)\b",
+            re.IGNORECASE,
+        )
+        for lm in labeled_re.finditer(ln):
+            tok_u = lm.group(1).upper()
+            if tok_u not in stop_words and tok_u not in found:
+                found.append(tok_u)
+
+        # Strip labeled segments & multiplier/date-adjacent tokens, then scan all bare alphabetic words
+        cleaned = labeled_re.sub(" ", ln)
+        cleaned = re.sub(r"(?:MULT|MULTIPLIER|乘數)\s*[:=]?\s*\d+", " ", cleaned, flags=re.IGNORECASE)
+        for bm in re.finditer(r"\b([A-Za-z]{1,5}(?:\.[A-Za-z])?)\b", cleaned):
+            tok_u = bm.group(1).upper()
+            if tok_u in stop_words:
+                continue
+            if tok_u not in found:
+                found.append(tok_u)
+        return found
 
     # First pass: distinguish header/meta lines vs leg lines, capturing 1-based line numbers
     header_symbol: Optional[str] = None
     header_symbol_line: Optional[int] = None
     header_date: Optional[str] = None
     header_date_line: Optional[int] = None
+    header_month_day: Optional[Dict[str, Any]] = None
+    header_month_day_line: Optional[int] = None
     header_strikes: Optional[List[str]] = None
     header_strikes_line: Optional[int] = None
     header_strategy: Optional[str] = None
@@ -1464,6 +1521,11 @@ def api_ocr_parse_text(req: OcrTextParseReq):
             raw_strike = m_leg.group(4)
             raw_right = m_leg.group(5)
             raw_mult = m_leg.group(6)
+            if not raw_mult:
+                # Capture (100) even if a ticker sits between Put/Call and (100), e.g. '145 Put QQQ (100)'
+                tail_m = re.search(r"\((\d+)\)", ln[m_leg.end():])
+                if tail_m:
+                    raw_mult = tail_m.group(1)
             s_u = raw_side.upper()
             side_val = "SELL" if s_u in ("SELL", "STO", "SHORT") else "BUY"
             right_val = "PUT" if raw_right.upper() in ("PUT", "P") else "CALL"
@@ -1475,15 +1537,18 @@ def api_ocr_parse_text(req: OcrTextParseReq):
                 mm = re.search(r"(?:MULT|MULTIPLIER|乘數)[:：\s]*(\d+)", ln, re.IGNORECASE)
                 if mm:
                     mult_val = mm.group(1)
-            exp_sym = _extract_explicit_leg_symbol(ln, m_leg)
+            exp_syms = _extract_explicit_leg_symbols(ln)
+            exp_sym = exp_syms[0] if len(exp_syms) == 1 else (None if not exp_syms else " / ".join(exp_syms))
             raw_q_int = abs(int(raw_qty)) if raw_qty else 1
             parsed_legs.append({
                 "asset_class": "OPTION",
                 "line_number": ln_no,
+                "explicit_symbols": exp_syms,
                 "explicit_symbol": exp_sym,
                 "symbol": exp_sym,
                 "explicit_expiry": ld["date"],
                 "expiry": ld["date"],
+                "month_day_only": ld.get("month_day"),
                 "date_parse_error": ld["error"],
                 "strike": raw_strike,
                 "right": right_val,
@@ -1524,14 +1589,18 @@ def api_ocr_parse_text(req: OcrTextParseReq):
                 if hd["date"]:
                     header_date = hd["date"]
                     header_date_line = ln_no
+                elif hd.get("month_day") and header_month_day is None:
+                    header_month_day = hd["month_day"]
+                    header_month_day_line = ln_no
 
-    global_date_res = _parse_ocr_date_detailed(text)
-    global_exp = header_date or global_date_res["date"]
-    if global_date_res["error"] and global_date_res["error"] not in date_errors:
-        date_errors.append(global_date_res["error"])
+    global_exp = header_date
 
     # Fallback for single-line IBKR/Futu summary where action comes AFTER strike
     if not parsed_legs:
+        gd = _parse_ocr_date_detailed(text)
+        if gd["error"] and gd["error"] not in date_errors:
+            date_errors.append(gd["error"])
+        global_exp = header_date or gd["date"]
         if header_symbol is None:
             sym_m = sym_pattern.search(upper)
             if sym_m and sym_m.group(1) not in stop_words:
@@ -1549,11 +1618,13 @@ def api_ocr_parse_text(req: OcrTextParseReq):
             parsed_legs.append({
                 "asset_class": "OPTION",
                 "line_number": 1,
+                "explicit_symbols": [header_symbol] if header_symbol else [],
                 "explicit_symbol": header_symbol,
                 "symbol": header_symbol,
                 "explicit_expiry": global_exp,
                 "expiry": global_exp,
-                "date_parse_error": None,
+                "month_day_only": gd.get("month_day"),
+                "date_parse_error": gd["error"],
                 "strike": strike_m.group(1),
                 "right": r_fb,
                 "side": side_fb,
@@ -1567,31 +1638,49 @@ def api_ocr_parse_text(req: OcrTextParseReq):
                 "raw_line": text,
             })
 
-    # Inherit expiry only when leg had no explicit date and no date parse error
+    # Inherit expiry ONLY from explicit complete header_date when leg had no explicit date, no yearless month_day, and no error
     for leg in parsed_legs:
-        if not leg.get("expiry") and not leg.get("date_parse_error"):
+        if not leg.get("expiry") and not leg.get("date_parse_error") and not leg.get("month_day_only") and global_exp:
             leg["expiry"] = global_exp
 
     conflicts: List[Dict[str, Any]] = []
 
-    # ---- Issue 2A: Per-leg explicit symbol & Cross-Symbol conflict detection ----
-    explicit_sym_legs = [(l["line_number"], l["explicit_symbol"]) for l in parsed_legs if l.get("explicit_symbol")]
-    distinct_leg_syms = list(dict.fromkeys([s for _, s in explicit_sym_legs]))
+    # ---- Issue 1 (V2.3.3): Same-leg & Cross-leg explicit symbol conflict detection ----
     cross_symbol_conflict = False
+    for leg in parsed_legs:
+        es = leg.get("explicit_symbols") or []
+        if len(es) > 1:
+            cross_symbol_conflict = True
+            conflicts.append({
+                "type": "SAME_LEG_SYMBOL_CONFLICT",
+                "line_a": leg["line_number"],
+                "value_a": es[0],
+                "line_b": leg["line_number"],
+                "value_b": es[1],
+                "message": f"同腿標的衝突：第 {leg['line_number']} 行同時出現多個不同標的（{' / '.join(es)}），無法確定該腿標的，已阻止套入，請保留原文核對修正。",
+            })
+
+    explicit_sym_legs = [
+        (l["line_number"], s)
+        for l in parsed_legs
+        for s in (l.get("explicit_symbols") or [])
+    ]
+    distinct_leg_syms = list(dict.fromkeys([s for _, s in explicit_sym_legs]))
     resolved_symbol: Optional[str] = None
 
     if len(distinct_leg_syms) > 1:
         cross_symbol_conflict = True
         ln_a, sym_a = explicit_sym_legs[0]
         ln_b, sym_b = next((ln, s) for ln, s in explicit_sym_legs if s != sym_a)
-        conflicts.append({
-            "type": "CROSS_SYMBOL",
-            "line_a": ln_a,
-            "value_a": sym_a,
-            "line_b": ln_b,
-            "value_b": sym_b,
-            "message": f"跨標的衝突：第 {ln_a} 行標的（{sym_a}）與第 {ln_b} 行標的（{sym_b}）不同，禁止合併為單一標的標準價差或計算單一標的固定風險上限，請核對或拆單處理。",
-        })
+        if not any(c["type"] == "SAME_LEG_SYMBOL_CONFLICT" and ln_a == ln_b for c in conflicts):
+            conflicts.append({
+                "type": "CROSS_SYMBOL",
+                "line_a": ln_a,
+                "value_a": sym_a,
+                "line_b": ln_b,
+                "value_b": sym_b,
+                "message": f"跨標的衝突：第 {ln_a} 行標的（{sym_a}）與第 {ln_b} 行標的（{sym_b}）不同，禁止合併為單一標的標準價差或計算單一標的固定風險上限，請核對或拆單處理。",
+            })
         resolved_symbol = None
     elif len(distinct_leg_syms) == 1:
         only_leg_sym = distinct_leg_syms[0]
@@ -1614,14 +1703,17 @@ def api_ocr_parse_text(req: OcrTextParseReq):
 
     # Only inherit header symbol onto unlabelled legs when source is unique & non-conflicting
     for leg in parsed_legs:
-        if leg.get("explicit_symbol"):
-            leg["symbol"] = leg["explicit_symbol"]
+        es = leg.get("explicit_symbols") or []
+        if len(es) == 1:
+            leg["symbol"] = es[0]
+        elif len(es) > 1:
+            leg["symbol"] = " / ".join(es)
         elif not cross_symbol_conflict and resolved_symbol:
             leg["symbol"] = resolved_symbol
         else:
             leg["symbol"] = None
 
-    # ---- Issue 2B: Header-vs-Leg Strikes, Expiry, and Strategy Direction conflicts ----
+    # ---- Issue 2B & V2.3.3 Issue 3: Header-vs-Leg Strikes, Expiry (including yearless header), and Strategy conflicts ----
     # 1) Header slash strikes vs leg strikes
     if header_strikes and len(parsed_legs) >= 2:
         try:
@@ -1644,8 +1736,12 @@ def api_ocr_parse_text(req: OcrTextParseReq):
         except Exception:
             pass
 
-    # 2) Header expiry vs leg expiries (preserve valid Diagonal / Calendar multi-expiry!)
+    # 2) Header expiry vs leg expiries (preserve valid Diagonal/Calendar AND resolve yearless header cleanly!)
     is_explicit_multi_exp = header_strategy in ("DIAGONAL", "CALENDAR") or bool(re.search(r"\b(DIAGONAL|CALENDAR)\b", upper))
+    header_date_source = "EXPLICIT_HEADER" if header_date else "NONE"
+    header_date_note: Optional[str] = None
+    requires_date_verification = False
+
     if header_date and not is_explicit_multi_exp:
         mismatched_exp = [
             (l["line_number"], l["explicit_expiry"])
@@ -1663,12 +1759,57 @@ def api_ocr_parse_text(req: OcrTextParseReq):
                 "value_b": leg_dates_str,
                 "message": f"標題與逐腿到期日衝突：第 {header_date_line or 1} 行標題到期日為 {header_date}，但{leg_lines_str}到期日為 {leg_dates_str}；請核對正確到期日並更正。",
             })
+    elif header_date is None and header_month_day is not None and parsed_legs:
+        leg_explicit_dates = [l.get("explicit_expiry") for l in parsed_legs]
+        if all(leg_explicit_dates) and len(set(leg_explicit_dates)) == 1:
+            uniform_iso = leg_explicit_dates[0]
+            try:
+                dt_obj = datetime.date.fromisoformat(uniform_iso)
+                if dt_obj.month == header_month_day["month"] and dt_obj.day == header_month_day["day"]:
+                    header_date_source = "INFERRED_FROM_UNIFORM_LEGS"
+                    requires_date_verification = True
+                    header_date_note = (
+                        f"第 {header_month_day_line or 1} 行標題僅含月日（{header_month_day['raw']}，無年份）；"
+                        f"兩腿皆有完整、合法且一致之到期日（{uniform_iso}）且月日吻合，日期取自逐腿明細，請核實年份後再確認套入。"
+                    )
+                else:
+                    conflicts.append({
+                        "type": "HEADER_EXPIRY_CONFLICT",
+                        "line_a": header_month_day_line or 1,
+                        "value_a": header_month_day["raw"],
+                        "line_b": parsed_legs[0]["line_number"],
+                        "value_b": uniform_iso,
+                        "message": f"標題與逐腿到期日衝突：第 {header_month_day_line or 1} 行標題月日為 {header_month_day['raw']}，但逐腿明細到期日為 {uniform_iso}（月日不吻合）；已阻止套入，請核對正確到期日。",
+                    })
+            except Exception:
+                pass
+        elif any(leg_explicit_dates) and not is_explicit_multi_exp:
+            # Check if any complete leg date contradicts header month/day
+            bad_md = []
+            for l in parsed_legs:
+                if l.get("explicit_expiry"):
+                    try:
+                        dt_obj = datetime.date.fromisoformat(l["explicit_expiry"])
+                        if dt_obj.month != header_month_day["month"] or dt_obj.day != header_month_day["day"]:
+                            bad_md.append((l["line_number"], l["explicit_expiry"]))
+                    except Exception:
+                        pass
+            if bad_md:
+                conflicts.append({
+                    "type": "HEADER_EXPIRY_CONFLICT",
+                    "line_a": header_month_day_line or 1,
+                    "value_a": header_month_day["raw"],
+                    "line_b": bad_md[0][0],
+                    "value_b": " / ".join(sorted({dt for _, dt in bad_md})),
+                    "message": f"標題與逐腿到期日衝突：第 {header_month_day_line or 1} 行標題月日為 {header_month_day['raw']}，與第 {bad_md[0][0]} 行到期日（{bad_md[0][1]}）不符，請人工核對。",
+                })
+        else:
+            header_date_source = "MISSING_YEAR_UNRESOLVED"
 
     # 3) Header strategy name vs actual leg directions / rights / strikes
     if header_strategy in ("BULL_PUT", "BEAR_PUT", "BULL_CALL", "BEAR_CALL") and len(parsed_legs) == 2:
         l1, l2 = parsed_legs[0], parsed_legs[1]
         k1, k2 = d(l1["strike"], ZERO), d(l2["strike"], ZERO)
-        s1, s2 = l1["side"], l2["side"]
         r1, r2 = l1["right"], l2["right"]
         hi_leg, lo_leg = (l1, l2) if k1 >= k2 else (l2, l1)
         strat_ok = False
@@ -1694,7 +1835,7 @@ def api_ocr_parse_text(req: OcrTextParseReq):
                 "message": f"標題策略與逐腿方向衝突：第 {header_strategy_line or 1} 行標題標示 {header_strategy_label}，但逐腿明細為（{leg_desc}）；兩者矛盾，已阻止直接套入，請核對買賣方向與 Call/Put。",
             })
 
-    # ---- Issue 1: Quantity Model (raw per-leg count vs per-set ratio vs sets) ----
+    # ---- Issue 1 & V2.3.3 Issue 2: Quantity Model with synced per-mode summaries ----
     qty_val: Optional[int] = None
     qty_line_no: Optional[int] = None
     for ln_no, ln in numbered_lines:
@@ -1728,8 +1869,6 @@ def api_ocr_parse_text(req: OcrTextParseReq):
                     "message": f"第 {qty_line_no or 1} 行 Quantity（{qty_val}）必須為大於 0 的整數。",
                 })
             elif all(q % qty_val == 0 for q in raw_qtys):
-                # Standard broker summary: per-leg numbers are TOTAL contracts, Quantity = sets!
-                # Preserves 2:1 ratios (e.g. Sell 4 / Sell 2 + Quantity 2 -> per_set_ratio 2:1, sets 2, total 4/2).
                 default_mode = "TOTAL_CONTRACTS"
                 sets_out = str(qty_val)
                 for l in parsed_legs:
@@ -1739,9 +1878,12 @@ def api_ocr_parse_text(req: OcrTextParseReq):
                     l["total_contracts"] = int(l["raw_leg_qty"])
                 ratio_desc = ":".join(l["per_set_ratio"] for l in parsed_legs)
                 tot_desc = " / ".join(f"{l['total_contracts']} 張" for l in parsed_legs)
+                sum_total = f"目前選擇【逐腿數字＝實際總張數】：每組比例 {ratio_desc} × {qty_val} 組 ＝ 平倉總張數 {tot_desc}（每腿只乘組數一次，絕不重複相乘）。"
                 interpretations.append({
                     "mode": "TOTAL_CONTRACTS",
-                    "label": f"逐腿數字＝實際總張數（推薦）：每組比例 {ratio_desc} × {qty_val} 組 ＝ 平倉總張數（{tot_desc}）",
+                    "title": "逐腿數字＝實際總張數",
+                    "label": f"逐腿數字＝實際總張數（預設）：每組比例 {ratio_desc} × {qty_val} 組 ＝ 平倉總張數（{tot_desc}）",
+                    "summary": sum_total,
                     "sets": str(qty_val),
                     "per_set_ratios": [l["per_set_ratio"] for l in parsed_legs],
                     "total_contracts": [l["total_contracts"] for l in parsed_legs],
@@ -1750,16 +1892,18 @@ def api_ocr_parse_text(req: OcrTextParseReq):
                     alt_ratio_desc = ":".join(str(l["raw_leg_qty"]) for l in parsed_legs)
                     alt_tot = [int(l["raw_leg_qty"]) * qty_val for l in parsed_legs]
                     alt_tot_desc = " / ".join(f"{t} 張" for t in alt_tot)
+                    sum_ratio = f"目前選擇【逐腿數字＝每組比例】：每組比例 {alt_ratio_desc} × {qty_val} 組 ＝ 平倉總張數 {alt_tot_desc}（已切換口徑，請確認報價單位後套入）。"
                     interpretations.append({
                         "mode": "PER_SET_RATIO",
+                        "title": "逐腿數字＝每組比例",
                         "label": f"逐腿數字＝每組比例：每組比例 {alt_ratio_desc} × {qty_val} 組 ＝ 平倉總張數（{alt_tot_desc}）",
+                        "summary": sum_ratio,
                         "sets": str(qty_val),
                         "per_set_ratios": [str(l["raw_leg_qty"]) for l in parsed_legs],
                         "total_contracts": alt_tot,
                     })
-                qty_note = f"已按券商總張數口徑拆解：每組比例 {ratio_desc} × {qty_val} 組 ＝ 總張數 {tot_desc}（每腿只乘組數一次，絕不重複相乘）。"
+                qty_note = sum_total
             elif g_val == 1 and qty_val > 1:
-                # Reduced per-set ratio on leg lines (e.g. Sell 1 / Buy 1 + Quantity 2)
                 default_mode = "PER_SET_RATIO"
                 sets_out = str(qty_val)
                 for l in parsed_legs:
@@ -1769,16 +1913,18 @@ def api_ocr_parse_text(req: OcrTextParseReq):
                     l["total_contracts"] = r_per_set * qty_val
                 ratio_desc = ":".join(l["per_set_ratio"] for l in parsed_legs)
                 tot_desc = " / ".join(f"{l['total_contracts']} 張" for l in parsed_legs)
+                sum_ratio = f"目前選擇【逐腿數字＝每組比例】：每組比例 {ratio_desc} × {qty_val} 組 ＝ 平倉總張數 {tot_desc}。"
                 interpretations.append({
                     "mode": "PER_SET_RATIO",
+                    "title": "逐腿數字＝每組比例",
                     "label": f"逐腿數字＝每組比例：每組比例 {ratio_desc} × {qty_val} 組 ＝ 平倉總張數（{tot_desc}）",
+                    "summary": sum_ratio,
                     "sets": str(qty_val),
                     "per_set_ratios": [l["per_set_ratio"] for l in parsed_legs],
                     "total_contracts": [l["total_contracts"] for l in parsed_legs],
                 })
-                qty_note = f"逐腿為最簡比例（{ratio_desc}），配合 Quantity {qty_val} 組 ＝ 平倉總張數 {tot_desc}。"
+                qty_note = sum_ratio
             else:
-                # Hard conflict, e.g. Sell 2 / Buy 2 + Quantity 3!
                 quantity_conflict = True
                 sets_out = None
                 leg_q_desc = "、".join(f"第 {l['line_number']} 行 {l['raw_leg_qty']} 張" for l in parsed_legs)
@@ -1791,7 +1937,6 @@ def api_ocr_parse_text(req: OcrTextParseReq):
                     "message": f"張數與組數衝突：第 {qty_line_no or 1} 行 Quantity（{qty_val}）與逐腿張數（{leg_q_desc}）無法整除對應，亦非 1:1 比例；已阻止套入，請核對實際張數與組數。",
                 })
         else:
-            # Quantity line OMITTED in source text (NEVER inherit stale ocSets from previous simulator run!)
             if g_val == 1:
                 default_mode = "TOTAL_CONTRACTS"
                 sets_out = "1"
@@ -1802,16 +1947,18 @@ def api_ocr_parse_text(req: OcrTextParseReq):
                     l["total_contracts"] = r_per_set
                 ratio_desc = ":".join(l["per_set_ratio"] for l in parsed_legs)
                 tot_desc = " / ".join(f"{l['total_contracts']} 張" for l in parsed_legs)
+                sum_omit = f"目前選擇【原文省略 Quantity，預設 1 組】：每組比例 {ratio_desc} × 1 組 ＝ 平倉總張數 {tot_desc}（絕不沿用模擬器上次組數）。"
                 interpretations.append({
                     "mode": "TOTAL_CONTRACTS",
+                    "title": "原文省略 Quantity（預設 1 組）",
                     "label": f"原文省略 Quantity 行，按逐腿總數計 1 組：每組比例 {ratio_desc} × 1 組 ＝ 平倉總張數（{tot_desc}）",
+                    "summary": sum_omit,
                     "sets": "1",
                     "per_set_ratios": [l["per_set_ratio"] for l in parsed_legs],
                     "total_contracts": [l["total_contracts"] for l in parsed_legs],
                 })
-                qty_note = "原文未提供 Quantity 行；按逐腿實際張數預設為 1 組（絕不沿用模擬器上次組數），請確認張數與每股報價單位。"
+                qty_note = sum_omit
             else:
-                # Quantity omitted AND gcd > 1 (e.g. Sell 2 / Buy 2 without Quantity) -> ambiguous!
                 ambiguous_quantity = True
                 default_mode = "TOTAL_CONTRACTS"
                 sets_out = str(g_val)
@@ -1823,16 +1970,22 @@ def api_ocr_parse_text(req: OcrTextParseReq):
                 ratio_div_desc = ":".join(str(q // g_val) for q in raw_qtys)
                 raw_ratio_desc = ":".join(str(q) for q in raw_qtys)
                 tot_desc = " / ".join(f"{q} 張" for q in raw_qtys)
+                sum_a = f"目前選擇【解釋 A（{g_val} 組標準組合）】：每組比例 {ratio_div_desc} × {g_val} 組 ＝ 平倉總張數 {tot_desc}（報價對應每 1 組每股淨價）。"
+                sum_b = f"目前選擇【解釋 B（1 組原比例組合）】：每組比例 {raw_ratio_desc} × 1 組 ＝ 平倉總張數 {tot_desc}（報價對應整份比例組合）。"
                 interpretations.append({
                     "mode": "TOTAL_CONTRACTS",
+                    "title": f"解釋 A（{g_val} 組標準組合）",
                     "label": f"解釋 A（{g_val} 組標準組合）：每組比例 {ratio_div_desc} × {g_val} 組 ＝ 平倉總張數（{tot_desc}），報價為每 1 組每股淨價",
+                    "summary": sum_a,
                     "sets": str(g_val),
                     "per_set_ratios": [str(q // g_val) for q in raw_qtys],
                     "total_contracts": list(raw_qtys),
                 })
                 interpretations.append({
                     "mode": "SINGLE_SET_RAW",
+                    "title": "解釋 B（1 組原比例組合）",
                     "label": f"解釋 B（1 組原比例組合）：每組比例 {raw_ratio_desc} × 1 組 ＝ 平倉總張數（{tot_desc}），報價為整份比例組合報價",
+                    "summary": sum_b,
                     "sets": "1",
                     "per_set_ratios": [str(q) for q in raw_qtys],
                     "total_contracts": list(raw_qtys),
@@ -1873,6 +2026,7 @@ def api_ocr_parse_text(req: OcrTextParseReq):
         and not is_explicit_multi_exp
     )
 
+    any_leg_missing_year = any(l.get("month_day_only") and not l.get("expiry") for l in parsed_legs)
     any_leg_incomplete = any(not (l.get("strike") and l.get("right") and l.get("side") and l.get("expiry")) for l in parsed_legs)
     missing_legs_detected = len(parsed_legs) < expected_legs
     has_date_error = bool(date_errors) or strategy_date_conflict
@@ -1906,6 +2060,8 @@ def api_ocr_parse_text(req: OcrTextParseReq):
         warnings_out.append(
             f"偵測到多腿組合文字（預期至少 {expected_legs} 條腿），但只成功解析出 {len(parsed_legs)} 條完整腿；已阻止套入單腿，請補齊缺漏腿文字或手動逐腿核實。"
         )
+    elif any_leg_missing_year:
+        warnings_out.append("標題與逐腿到期日均缺少年份（系統絕不猜測年份），已阻止直接套入，請補齊完整到期日（YYYY-MM-DD）。")
     elif any_leg_incomplete or not parsed_legs:
         warnings_out.append("部分合約腿缺少到期日、行使價或買賣方向，已阻止直接套入，請先核對補齊。")
 
@@ -1941,6 +2097,7 @@ def api_ocr_parse_text(req: OcrTextParseReq):
     return {
         "local_only": True,
         "requires_manual_verification": True,
+        "requires_date_verification": requires_date_verification,
         "after_hours_flag": after_hours,
         "quote_status_label": "收市報價／非即時行情" if after_hours else "截圖參考價（非即時自動報價，請核對實時 Bid/Ask；Bid/Ask/Last 絕不自動當作成交價）",
         "redacted_preview": redacted,
@@ -1957,6 +2114,9 @@ def api_ocr_parse_text(req: OcrTextParseReq):
             "symbol_line": header_symbol_line,
             "expiry": header_date,
             "expiry_line": header_date_line,
+            "month_day_only": header_month_day,
+            "date_source": header_date_source,
+            "date_note": header_date_note,
             "strikes": header_strikes,
             "strikes_line": header_strikes_line,
             "strategy": header_strategy,

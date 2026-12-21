@@ -1,5 +1,5 @@
-import { api, closeModal, downloadTextFile, esc, fmtUsd, openModal, pnlClass, showToast } from './api.js';
-import { clearOrderCheckVerification, getDefaultExpiryNy, initOrderCheck, loadStrategyIntoOrderCheck, runOrderCheck } from './order_check.js';
+import { api, closeModal, downloadTextFile, esc, fmtUsd, openModal, pnlClass, showToast } from './api.js?v=2.3.3';
+import { clearOrderCheckVerification, getDefaultExpiryNy, initOrderCheck, loadStrategyIntoOrderCheck, runOrderCheck } from './order_check.js?v=2.3.3';
 
 const LOCAL_AUTOSAVE_KEY = 'wb_local_autosave_v2_1';
 

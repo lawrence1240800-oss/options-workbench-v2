@@ -525,6 +525,7 @@ async function runPathCalc() {{
       }}
     }}
     if (url === '/api/order-check') {{
+      if (opts.body?.symbol !== 'NVDA') return Promise.resolve(REAL.a_calc_json);
       return new Promise((resolve) => {{
         events.push({{ event: 'A-held', t: Date.now() }});
         releaseACalc = () => {{

@@ -1,22 +1,70 @@
 from __future__ import annotations
 
+import asyncio
 import contextvars
 import datetime
+import hmac
 import json
 import math
 import os
 import re
 import secrets
 import sqlite3
+import threading
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, PlainTextResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+
+from . import pg_adapter as pg, magic_link
+from .assisted import (
+    approve_assisted_entry,
+    claim_pairing_code,
+    confirm_origin_phrase,
+    create_assisted_draft,
+    get_origin_draft_status,
+    get_owner_assisted_preview,
+    parse_structured_assisted_text,
+    reject_assisted_entry,
+    validate_and_enrich_assisted_payload,
+)
+from .auth_cloud import (
+    ASSIST_ORIGIN_COOKIE_NAME,
+    OtpRateLimitError,
+    SESSION_COOKIE_NAME,
+    get_auth_provider,
+    get_otp_digit_length,
+    get_user_ledger_db_path,
+    init_auth_db,
+    is_private_auth_enabled,
+    list_user_sessions,
+    request_email_otp,
+    resolve_session,
+    revoke_other_sessions,
+    revoke_session,
+    set_last_account_preference,
+    verify_email_otp_and_create_session,
+)
+from .pg_adapter import CloudStorageUnavailableError, check_postgres_health, is_postgres_backend_enabled
+from .sync_dedup import (
+    ConflictError,
+    bump_ledger_version,
+    canonical_json_hash,
+    commit_safe_migration,
+    create_encrypted_backup,
+    decrypt_and_verify_backup,
+    find_duplicate_or_similar_execution,
+    get_ledger_events_since,
+    get_ledger_version,
+    lookup_idempotency,
+    preview_safe_migration,
+    save_idempotency,
+)
 
 from .capital import (
     create_capital_pool,
@@ -75,18 +123,21 @@ from .strategies import (
     EXTRA_TEMPLATES,
     STRATEGY_CATALOG,
     compare_intent_vs_actual,
+    parse_structure_code,
     evaluate_pre_trade_safety,
     recognize_strategy,
 )
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 FRONTEND_DIR = PROJECT_ROOT / "frontend"
-APP_VERSION = "2.3.4"
+APP_VERSION = "2.4.0"
 WORKSPACE_COOKIE = "wb_workspace_id"
 CURRENT_WORKSPACE_ID: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("CURRENT_WORKSPACE_ID", default=None)
+CURRENT_AUTH_SESSION: contextvars.ContextVar[Optional[Dict[str, Any]]] = contextvars.ContextVar("CURRENT_AUTH_SESSION", default=None)
+_LEDGER_WRITE_LOCK = threading.RLock()
 
 app = FastAPI(
-    title="Lawrence 期權策略工作台 V2.3.4",
+    title="Lawrence 期權策略工作台 V2.4.0",
     version=APP_VERSION,
 )
 
@@ -106,49 +157,208 @@ def _is_multi_user_mode() -> bool:
     )
 
 
+def _is_https_request(request: Request) -> bool:
+    xfp = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+    return request.url.scheme == "https" or xfp == "https"
+
+
+def _same_origin_ok(request: Request) -> bool:
+    origin = (request.headers.get("origin") or "").strip()
+    if not origin:
+        return not pg.is_production()
+    host_origin = f"{'https' if _is_https_request(request) else request.url.scheme}://{request.headers.get('host', '')}"
+    allowed = {host_origin}
+    extra = os.environ.get("WORKBENCH_ALLOWED_ORIGINS", "")
+    for o in extra.split(","):
+        if o.strip():
+            allowed.add(o.strip().rstrip("/"))
+    return origin.rstrip("/") in allowed
+
+
+def _current_owner_scope() -> str:
+    sess = CURRENT_AUTH_SESSION.get()
+    if sess and sess.get("user_id"):
+        return str(sess["user_id"])
+    if is_postgres_backend_enabled(): return "__demo__"
+    ws_id = CURRENT_WORKSPACE_ID.get()
+    return f"ws:{ws_id}" if ws_id else "local_default"
+
+
+def _require_account_access(account_id: Optional[str], write: bool = False) -> None:
+    """Enforce strict guest DEMO-only boundary when WORKBENCH_PRIVATE_AUTH=true."""
+    if not is_private_auth_enabled():
+        return
+    sess = CURRENT_AUTH_SESSION.get()
+    if sess is not None:
+        return
+    # Unauthenticated guest: ONLY ACC_DEMO read/sandbox is allowed; NEVER LIVE/PAPER!
+    if not account_id or account_id != "ACC_DEMO":
+        raise HTTPException(status_code=401, detail="請先以私人帳戶登入才可存取 LIVE／PAPER 帳本")
+    if write:
+        raise HTTPException(status_code=401, detail="訪客模式僅供檢視合成 DEMO 及落單前試算；請登入後才可寫入帳本")
+
+
+def _require_authenticated_session() -> Dict[str, Any]:
+    sess = CURRENT_AUTH_SESSION.get()
+    if not sess:
+        raise HTTPException(status_code=401, detail="請先登入私人帳戶")
+    return sess
+
+
 @app.middleware("http")
 async def workspace_isolation_middleware(request: Request, call_next):
-    """Per-user/browser isolated SQLite workspace middleware.
-    - On Render / multi-user mode: every visitor without a valid cookie/header receives a fresh 128-bit
-      HttpOnly workspace cookie backed by its own isolated SQLite file so friends NEVER see each other's trades.
-    - In local single-user mode: honors explicit X-Workspace-Id / cookie if sent, otherwise preserves existing data/workbench.db.
-    """
+    """V2.4.0 Private Auth Session + CSRF + Per-User Ledger Isolation + Cache-Control Middleware."""
+    req_path = request.url.path or ""
+    method = (request.method or "GET").upper()
+
+    # 1. Resolve revocable backend session cookie (immutable verified user_id ONLY!)
+    raw_sess_cookie = request.cookies.get(SESSION_COOKIE_NAME)
+    auth_sess: Optional[Dict[str, Any]] = None
+    if raw_sess_cookie and req_path.startswith('/api/') and req_path not in ('/api/auth/verify-otp','/api/auth/request-otp'):
+        aconn = init_auth_db()
+        try:
+            auth_sess = await asyncio.to_thread(resolve_session, aconn, raw_sess_cookie,
+                not req_path.startswith(('/api/sync/','/api/auth/status')),
+                'shared' if method=='GET' and req_path=='/api/dashboard' else True)
+        finally:
+            aconn.close()
+
+    if pg.is_postgres_backend_enabled() and req_path.startswith('/api/'):
+        u=pg.current()
+        if auth_sess and method=='GET' and req_path=='/api/dashboard':
+            # Initial setup runs in the exclusive login/startup transaction.
+            u.seeded=True
+        if not auth_sess:
+            u.scope('current_user_id', '')
+            if req_path in ('/api/startup','/api/accounts','/api/dashboard','/api/strategies/coverage','/api/order-check',
+                            '/api/pools/size','/api/calendar','/api/review','/api/import/batches'):
+                if request.query_params.get('account_id','ACC_DEMO')!='ACC_DEMO':
+                    return JSONResponse({'detail':'請登入'},401)
+                u.scope('current_user_id','__demo__')
+                await asyncio.to_thread(u.lock,'owner:__demo__')
+            elif not (req_path in ('/api/auth/status','/api/auth/logout','/api/auth/request-otp',
+                    magic_link.FINISH,'/api/auth/verify-otp','/api/health','/api/security/status','/api/ocr/parse-text',
+                    '/api/assisted/parse-text','/api/assisted/drafts') or req_path.startswith('/api/assisted/drafts/')):
+                return JSONResponse({'detail':'請登入'},401)
+        if req_path.startswith('/api/assisted/drafts/') and request.cookies.get(ASSIST_ORIGIN_COOKIE_NAME):
+            from .assisted import _hash_secret
+            u.scope('origin_digest',_hash_secret(request.cookies[ASSIST_ORIGIN_COOKIE_NAME]))
+        if req_path in ('/api/restore/json/commit','/api/backup'):
+            return JSONResponse({'detail':'雲端只接受加密備份及非破壞合併'},409)
+        if method not in ('GET','HEAD') and not _same_origin_ok(request):
+            return JSONResponse({'detail':'請從原網域操作'},403)
+    # 2. Enforce CSRF + Same-Origin on state-changing requests when session-authenticated
+    csrf_exempt_paths = {
+        "/api/auth/request-otp",
+        "/api/auth/verify-otp",
+        "/api/assisted/parse-text",
+        "/api/assisted/drafts",
+    }
+    is_assisted_origin_action = req_path.startswith("/api/assisted/drafts/")
+    if auth_sess is not None and method in ("POST", "PUT", "DELETE", "PATCH"):
+        if req_path not in csrf_exempt_paths and not is_assisted_origin_action:
+            if not _same_origin_ok(request):
+                return JSONResponse(status_code=403, content={"detail": "來源網域驗證失敗（Same-Origin Check）"})
+            got_csrf = (request.headers.get("X-CSRF-Token") or "").strip()
+            if not got_csrf or not hmac.compare_digest(got_csrf, auth_sess["csrf_token"]):
+                return JSONResponse(status_code=403, content={"detail": "CSRF Token 驗證失敗，請重新整理頁面"})
+
+    # 3. Guest workspace cookie (strictly for unauthenticated DEMO sandbox ONLY; ignored once logged in!)
     raw_ws = request.headers.get("X-Workspace-Id") or request.cookies.get(WORKSPACE_COOKIE)
     ws_id: Optional[str] = raw_ws if (raw_ws and WORKSPACE_ID_RE.match(raw_ws)) else None
     created_cookie = False
-    if ws_id is None and _is_multi_user_mode():
+    if auth_sess is None and ws_id is None and _is_multi_user_mode():
         ws_id = f"ws_{secrets.token_hex(16)}"
         created_cookie = True
 
-    token = CURRENT_WORKSPACE_ID.set(ws_id)
+    ws_tok = CURRENT_WORKSPACE_ID.set(ws_id)
+    auth_tok = CURRENT_AUTH_SESSION.set(auth_sess)
     try:
         response = await call_next(request)
+    except CloudStorageUnavailableError as exc:
+        response = JSONResponse(status_code=503, content={"detail": str(exc), "sync_status": "UNAVAILABLE"})
     finally:
-        CURRENT_WORKSPACE_ID.reset(token)
+        CURRENT_AUTH_SESSION.reset(auth_tok)
+        CURRENT_WORKSPACE_ID.reset(ws_tok)
 
     if created_cookie and ws_id:
-        is_https = request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https"
         response.set_cookie(
             key=WORKSPACE_COOKIE,
             value=ws_id,
             httponly=True,
             samesite="lax",
-            secure=is_https,
+            secure=_is_https_request(request),
             max_age=60 * 60 * 24 * 365,
             path="/",
         )
-    req_path = request.url.path or ""
-    if req_path == "/" or req_path.startswith("/static/"):
+    if req_path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-store, private, max-age=0"
+        response.headers["Pragma"] = "no-cache"
+    elif req_path == "/" or req_path.startswith("/static/"):
         response.headers["Cache-Control"] = "no-cache, must-revalidate"
     return response
 
 
+@app.middleware("http")
+async def postgres_request_unit(request: Request, call_next):
+    path=request.url.path
+    if not path.startswith('/api/'):
+        return await call_next(request)
+    try:
+        pg.check_config()
+        if not pg.is_postgres_backend_enabled():
+            return await call_next(request)
+        if pg.is_production() and path != '/api/health' and not _is_https_request(request):
+            return JSONResponse({'detail':'需要安全連線'},403)
+        # Every ledger operation, including its version/receipt, commits before HTTP success.
+        with pg.transaction() as u:
+            res=await call_next(request)
+            if res.status_code>=400 and u.dirty:
+                u.rollback()
+            if res.status_code>=400 and u.db_error:
+                return JSONResponse({'detail':'未同步，交易已取消'},503,headers={'Cache-Control':'no-store'})
+            if res.status_code<400 and u.failed:
+                raise CloudStorageUnavailableError()
+            if res.status_code>=400:
+                res.headers['Cache-Control']='no-store, private'
+            if (res.status_code<400 and request.method not in ('GET','HEAD') and u.owner and u.dirty and
+                    path.startswith(('/api/trades','/api/pools','/api/import/batches','/api/cash','/api/rule-cards',
+                        '/api/accounts','/api/quotes','/api/executions','/api/reconcile')) and not u.events):
+                params=request.path_params
+                if params.get('account_id'):
+                    u.changed.add(params['account_id'])
+                for key,table in [('trade_id','trades'),('execution_id','executions'),('batch_id','import_batches')]:
+                    if params.get(key):
+                        row=u.execute(f'SELECT account_id FROM {table} WHERE id=?',(params[key],)).fetchone()
+                        if row: u.changed.add(row['account_id'])
+                # Quotes, account lists and rule edits can affect multiple views for this user.
+                for account in sorted(u.changed or {r['id'] for r in u.execute('SELECT id FROM accounts').fetchall()}):
+                    bump_ledger_version(u,u.owner,account,'LEDGER_CHANGE')
+        return res
+    except CloudStorageUnavailableError:
+        return JSONResponse({'detail':'未同步，請檢查雲端設定及資料庫','sync_status':'UNAVAILABLE'},
+                            503,headers={'Cache-Control':'no-store'})
+
+def _pg_ledger(u):
+    if not u.owner:raise HTTPException(401,'請登入')
+    if not u.seeded:
+        if not u.execute("SELECT 1 FROM accounts WHERE id='ACC_DEMO'").fetchone():
+            from .seed import initialize_new_owner
+            initialize_new_owner(u)
+        u.seeded=True
+    return u
+
 def _current_db_path() -> Path:
+    if is_postgres_backend_enabled(): raise CloudStorageUnavailableError()
+    auth_sess = CURRENT_AUTH_SESSION.get()
+    if auth_sess and auth_sess.get("user_id"):
+        return get_user_ledger_db_path(str(auth_sess["user_id"]))
     ws_id = CURRENT_WORKSPACE_ID.get()
     return resolve_workspace_db_path(ws_id)
 
 
 def _conn() -> sqlite3.Connection:
+    if is_postgres_backend_enabled():return _pg_ledger(pg.current())
     conn = init_db(_current_db_path())
     ensure_initial_accounts(conn)
     return conn
@@ -233,6 +443,7 @@ class OpenTradeReq(BaseModel):
     broker: str = "MANUAL"
     broker_execution_id: Optional[str] = None
     structure: str = ""
+    expiry: Optional[str] = None
     intended_strategy: Optional[str] = None
     strategy_code_override: Optional[str] = None
     strategy_version: str = "v2.0"
@@ -242,6 +453,9 @@ class OpenTradeReq(BaseModel):
     tags: Optional[List[str]] = None
     verified_cash: Optional[str] = None
     verified_stock_shares: Optional[str] = None
+    idempotency_key: Optional[str] = None
+    confirm_independent_fill: bool = False
+    independent_reason: str = ""
 
 
 class CloseTradeReq(BaseModel):
@@ -254,6 +468,10 @@ class CloseTradeReq(BaseModel):
     match_method: str = "FIFO"
     specific_lot_id: Optional[str] = None
     override_reason: str = ""
+    idempotency_key: Optional[str] = None
+    expected_remaining_qty: Optional[str] = None
+    independent_reason: str = ""
+    expected_ledger_version: Optional[int] = None
 
 
 class RollTradeReq(BaseModel):
@@ -354,7 +572,7 @@ class CsvImportReq(BaseModel):
     filename: str = "import.csv"
     csv_text: str
     column_mapping: Optional[Dict[str, str]] = None
-    allow_suspect_duplicates: bool = True
+    allow_suspect_duplicates: bool = False
 
 
 class ReconcileReq(BaseModel):
@@ -394,15 +612,18 @@ def health():
     return {
         "status": "ok",
         "version": APP_VERSION,
-        "app": "Lawrence 期權策略工作台 V2.3.4",
+        "app": "Lawrence 期權策略工作台 V2.4.0",
         "times": format_dual_times(now),
         "today_ny": today_ny,
         "default_expiry_ny": default_future_expiry_ny(32, today_ny),
         "default_far_expiry_ny": default_far_expiry_ny(380, today_ny),
         "is_ny_market_open": is_ny_regular_market_hours(),
-        "offline_capable": True,
+        "offline_capable": not is_postgres_backend_enabled(),
         "live_broker_execution": False,
         "multi_user_isolated": True,
+        "private_auth_enabled": is_private_auth_enabled(),
+        "auth_provider": get_auth_provider(),
+        "storage_backend": "postgres" if is_postgres_backend_enabled() else "sqlite_isolated",
     }
 
 
@@ -411,6 +632,13 @@ def security_status():
     ws_id = CURRENT_WORKSPACE_ID.get()
     masked = f"{ws_id[:6]}...{ws_id[-4:]}" if ws_id and len(ws_id) > 10 else ("local_default" if not ws_id else ws_id)
     is_render = os.environ.get("RENDER", "").lower() == "true"
+    if is_postgres_backend_enabled():
+        return dict(version=APP_VERSION,isolation_mode="PRIVATE_POSTGRES",workspace_id_masked="private",
+                    multi_user_isolated=True,demo_paper_live_separated=True,friends_cannot_see_your_trades=True,
+                    third_party_api_keys_exposed=False,live_broker_execution=False,render_ephemeral_filesystem=is_render,
+                    storage_architecture=dict(database="PostgreSQL · 私人帳本",localStorage="介面偏好",
+                    indexedDB="未使用",render_restart_impact="私人帳本存於 PostgreSQL。請另存加密備份。"),
+                    backup_restore_supported=True)
     return {
         "version": APP_VERSION,
         "isolation_mode": "MULTI_USER_WORKSPACE" if (_is_multi_user_mode() or ws_id) else "LOCAL_SINGLE_USER",
@@ -436,6 +664,8 @@ def list_accounts():
     conn = _conn()
     try:
         rows = [dict(r) for r in conn.execute("SELECT * FROM accounts ORDER BY created_at ASC").fetchall()]
+        if is_private_auth_enabled() and CURRENT_AUTH_SESSION.get() is None:
+            rows = [r for r in rows if r.get("id") == "ACC_DEMO" or r.get("mode") == "DEMO"]
         return {"accounts": rows}
     finally:
         conn.close()
@@ -477,6 +707,7 @@ def api_update_broker_metrics(account_id: str, req: BrokerMetricsReq):
 @app.post("/api/cash")
 def api_record_cash(req: CashEntryReq):
     conn = _conn()
+    if pg.ACTIVE.get() is not None: pg.ACTIVE.get().changed.add(req.account_id)
     try:
         row = record_cash_entry(
             conn,
@@ -497,6 +728,20 @@ def api_record_cash(req: CashEntryReq):
         conn.close()
 
 
+@app.get("/api/startup")
+def api_startup():
+    """One authenticated request, no client-chosen owner, no cross-request cache."""
+    auth=api_auth_status()
+    accounts=list_accounts()
+    ids=[a['id'] for a in accounts['accounts']]
+    if not ids:raise HTTPException(404,'找不到帳戶')
+    initial=auth.get('last_account_id') or 'ACC_DEMO'
+    if initial not in ids:initial=ids[0]
+    return dict(health=health(),auth=auth,security=security_status(),
+                accounts=accounts,coverage=api_strategy_coverage(),initial=initial,
+                dashboard=api_dashboard(initial,None,None,'ALL',None,None))
+
+
 @app.get("/api/dashboard")
 def api_dashboard(
     account_id: str = Query("ACC_DEMO"),
@@ -506,9 +751,13 @@ def api_dashboard(
     start_date: Optional[str] = Query(None),
     end_date: Optional[str] = Query(None),
 ):
+    _require_account_access(account_id, write=False)
     conn = _conn()
+    aconn = init_auth_db()
     try:
-        overview = get_account_capital_overview(conn, account_id)
+        snapshot=pg.dashboard_snapshot(conn,account_id) if isinstance(conn,pg.PgUnit) else None
+        lv = snapshot if snapshot is not None else get_ledger_version(aconn, _current_owner_scope(), account_id)
+        overview = get_account_capital_overview(conn, account_id,snapshot=snapshot)
         pools = overview["strategy_budgets"]
 
         # Period date filter for realized P&L
@@ -524,25 +773,25 @@ def api_dashboard(
 
         selected_pool = None
         if pool_id:
-            selected_pool = get_pool_status(conn, pool_id, basis_mode_override=basis_mode)
+            selected_pool = get_pool_status(conn, pool_id, basis_mode_override=basis_mode,snapshot=snapshot)
             used_budget = d(selected_pool["total_used"])
             avail_budget = d(selected_pool["pool_balance"])
             budget_formula = selected_pool["balance_formula"]
         else:
             # Sum top-level / leaf pools cleanly (only leaf pools if shared children exist, else independent pools)
-            parent_ids = {
+            parent_ids = {p["parent_pool_id"] for p in snapshot["pools"] if p["parent_pool_id"]} if snapshot is not None else {
                 r["parent_pool_id"]
                 for r in conn.execute("SELECT DISTINCT parent_pool_id FROM capital_pools WHERE account_id = ? AND parent_pool_id IS NOT NULL", (account_id,)).fetchall()
             }
             leaf_pools = [p for p in pools if p["pool_id"] not in parent_ids]
             if basis_mode:
-                leaf_pools = [get_pool_status(conn, p["pool_id"], basis_mode_override=basis_mode) for p in leaf_pools]
+                leaf_pools = [get_pool_status(conn, p["pool_id"], basis_mode_override=basis_mode,snapshot=snapshot) for p in leaf_pools]
             used_budget = sum((d(p["total_used"]) for p in leaf_pools), ZERO)
             avail_budget = sum((d(p["pool_balance"]) for p in leaf_pools), ZERO)
             budget_formula = f"所有有效資金池合計：已用預留 ${q2(used_budget)}｜可分配餘額 ${q2(avail_budget)}"
 
-        cal = get_calendar_and_statements(conn, account_id, pool_id=pool_id, start_date=sd, end_date=ed)
-        unreal = compute_unrealized_summary(conn, account_id, pool_id=pool_id)
+        cal = get_calendar_and_statements(conn, account_id, pool_id=pool_id, start_date=sd, end_date=ed, snapshot=snapshot)
+        unreal = compute_unrealized_summary(conn, account_id, pool_id=pool_id,snapshot=snapshot)
 
         # Open & recent trades with legs & lot status
         sql = "SELECT * FROM trades WHERE account_id = ? AND status != 'VOID'"
@@ -551,15 +800,21 @@ def api_dashboard(
             sql += " AND pool_id = ?"
             params.append(pool_id)
         sql += " ORDER BY CASE WHEN status IN ('OPEN','PARTIAL') THEN 0 ELSE 1 END, opened_at_utc DESC"
-        trade_rows = conn.execute(sql, params).fetchall()
+        if isinstance(conn,pg.PgUnit):
+            trade_rows=[tr for tr in snapshot["trades"] if tr["status"]!="VOID" and (not pool_id or tr["pool_id"]==pool_id)]
+        else:
+            trade_rows=conn.execute(sql,params).fetchall()
 
         trades_out = []
         alerts: List[Dict[str, Any]] = []
         for tr in trade_rows:
-            legs = [dict(l) for l in conn.execute("SELECT * FROM contract_legs WHERE trade_id = ? ORDER BY leg_index", (tr["id"],)).fetchall()]
-            lots = [dict(l) for l in conn.execute("SELECT * FROM position_lots WHERE trade_id = ?", (tr["id"],)).fetchall()]
-            execs = [dict(e) for e in conn.execute("SELECT * FROM executions WHERE trade_id = ? AND is_void = 0 ORDER BY executed_at_utc ASC", (tr["id"],)).fetchall()]
-            matches = conn.execute("SELECT realized_net_pnl FROM lot_matches WHERE trade_id = ?", (tr["id"],)).fetchall()
+            if isinstance(conn,pg.PgUnit):
+                legs,lots,execs,matches=(tr[k] or [] for k in ('qa_legs','qa_lots','qa_execs','qa_matches'))
+            else:
+                legs = [dict(l) for l in conn.execute("SELECT * FROM contract_legs WHERE trade_id = ? ORDER BY leg_index", (tr["id"],)).fetchall()]
+                lots = [dict(l) for l in conn.execute("SELECT * FROM position_lots WHERE trade_id = ?", (tr["id"],)).fetchall()]
+                execs = [dict(e) for e in conn.execute("SELECT * FROM executions WHERE trade_id = ? AND is_void = 0 ORDER BY executed_at_utc ASC", (tr["id"],)).fetchall()]
+                matches = conn.execute("SELECT realized_net_pnl FROM lot_matches WHERE trade_id = ?", (tr["id"],)).fetchall()
             open_lots = [l for l in lots if l["status"] == "OPEN"]
             rem_qty = sum((d(l["remaining_qty"]) for l in open_lots), ZERO)
             realized_pnl = sum((d(m["realized_net_pnl"]) for m in matches), ZERO)
@@ -635,6 +890,8 @@ def api_dashboard(
 
         return {
             "as_of": format_dual_times(format_utc(now_utc())),
+            "ledger_version": lv["version"],
+            "ledger_updated_at": lv["updated_at"],
             "account": overview["account"],
             "kpis": {
                 "used_budget": {
@@ -668,6 +925,7 @@ def api_dashboard(
         raise HTTPException(status_code=400, detail=str(exc))
     finally:
         conn.close()
+        aconn.close()
 
 
 # ---------- Capital Pools & Position Sizer ----------
@@ -675,6 +933,7 @@ def api_dashboard(
 @app.post("/api/pools")
 def api_create_pool(req: PoolCreateReq):
     conn = _conn()
+    if pg.ACTIVE.get() is not None: pg.ACTIVE.get().changed.add(req.account_id)
     try:
         pool = create_capital_pool(
             conn,
@@ -703,6 +962,7 @@ def api_create_pool(req: PoolCreateReq):
 @app.post("/api/pools/old-sheet-templates")
 def api_create_old_sheet_templates(req: OldSheetTemplateReq):
     conn = _conn()
+    if pg.ACTIVE.get() is not None: pg.ACTIVE.get().changed.add(req.account_id)
     try:
         res = create_old_sheet_templates(
             conn,
@@ -742,53 +1002,117 @@ def api_size_position(req: PositionSizeReq):
         conn.close()
 
 
+from . import trade_io
+
 # ---------- Trades: Open, Close Preview/Confirm, Roll, Settle, Timeline ----------
 
 @app.post("/api/trades")
-def api_open_trade(req: OpenTradeReq):
-    conn = _conn()
-    try:
-        return open_trade(
-            conn,
-            account_id=req.account_id,
-            pool_id=req.pool_id,
-            symbol=req.symbol,
-            legs=req.legs,
-            net_type=req.net_type,
-            price=d(req.price),
-            sets=d(req.sets),
-            multiplier=d(req.multiplier),
-            commission=d(req.commission),
-            exchange_fee=d(req.exchange_fee),
-            tax=d(req.tax),
-            total_fees=d_opt(req.total_fees),
-            fees_unknown=req.fees_unknown,
-            net_cash_includes_fees=req.net_cash_includes_fees,
-            executed_at=req.executed_at,
-            broker=req.broker,
-            broker_execution_id=req.broker_execution_id,
-            structure=req.structure,
-            intended_strategy=req.intended_strategy,
-            strategy_code_override=req.strategy_code_override,
-            strategy_version=req.strategy_version,
-            currency=req.currency,
-            rule_snapshot=req.rule_snapshot,
-            notes=req.notes,
-            tags=req.tags,
-            verified_cash=d_opt(req.verified_cash),
-            verified_stock_shares=d_opt(req.verified_stock_shares),
-        )
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-    finally:
-        conn.close()
+def api_open_trade(req: OpenTradeReq, request: Request):
+    _require_account_access(req.account_id, write=True)
+    if not req.legs and req.structure and req.expiry:
+        req.legs=parse_structure_code(req.structure,req.symbol,req.expiry,d(req.multiplier))
+    idem_key = (request.headers.get("X-Idempotency-Key") or req.idempotency_key or "").strip() or None
+    owner_scope = _current_owner_scope()
+    req_hash = canonical_json_hash(req.model_dump(exclude={"idempotency_key"}))
+
+    with _LEDGER_WRITE_LOCK:
+        aconn = init_auth_db()
+        conn = _conn()
+        try:
+            data = trade_io.load(conn, account_id=req.account_id, symbol=req.symbol, idem=idem_key)
+            cached = lookup_idempotency(aconn, owner_scope, req.account_id, idem_key, req_hash, _inputs=data)
+            if cached is not None:
+                return cached
+
+            # Unified dedup across manual / assisted / CSV / JSON (prevents double-click & cross-device dup!)
+            eff_fees = d_opt(req.total_fees)
+            if eff_fees is None:
+                eff_fees = d(req.commission) + d(req.exchange_fee) + d(req.tax)
+            dup = find_duplicate_or_similar_execution(
+                conn,
+                account_id=req.account_id,
+                broker=req.broker,
+                broker_execution_id=req.broker_execution_id,
+                symbol=req.symbol,
+                action="OPEN",
+                net_type=req.net_type,
+                price=req.price,
+                sets=req.sets,
+                multiplier=req.multiplier,
+                total_fees=eff_fees,
+                executed_at=req.executed_at,
+                legs=req.legs,
+                _inputs=data,
+            )
+            if dup["classification"] == "EXACT_DUPLICATE":
+                raise HTTPException(status_code=409, detail=dup["reason"])
+            if dup["classification"] == "SUSPECT_DUPLICATE" and not req.confirm_independent_fill:
+                raise HTTPException(status_code=409, detail=dup["reason"])
+
+            with trade_io.write(conn):
+                res = open_trade(
+                    conn,
+                    account_id=req.account_id,
+                    pool_id=req.pool_id,
+                    symbol=req.symbol,
+                    legs=req.legs,
+                    net_type=req.net_type,
+                    price=d(req.price),
+                    sets=d(req.sets),
+                    multiplier=d(req.multiplier),
+                    commission=d(req.commission),
+                    exchange_fee=d(req.exchange_fee),
+                    tax=d(req.tax),
+                    total_fees=d_opt(req.total_fees),
+                    fees_unknown=req.fees_unknown,
+                    net_cash_includes_fees=req.net_cash_includes_fees,
+                    executed_at=req.executed_at,
+                    broker=req.broker,
+                    broker_execution_id=req.broker_execution_id,
+                    structure=req.structure,
+                    intended_strategy=req.intended_strategy,
+                    strategy_code_override=req.strategy_code_override,
+                    strategy_version=req.strategy_version,
+                    currency=req.currency,
+                    rule_snapshot=req.rule_snapshot,
+                    notes=req.notes,
+                    tags=req.tags,
+                    verified_cash=d_opt(req.verified_cash),
+                    verified_stock_shares=d_opt(req.verified_stock_shares),
+                    _inputs=data,
+                )
+                ver_info = bump_ledger_version(
+                    aconn,
+                    owner_scope,
+                    req.account_id,
+                    event_type="TRADE_OPEN", _inputs=data,
+                    trade_id=res.get("trade_id"),
+                    summary={"symbol": req.symbol, "sets": req.sets},
+                )
+                res["ledger_version"] = ver_info["version"]
+                save_idempotency(aconn, owner_scope, req.account_id, idem_key, req_hash, res.get("trade_id"), res)
+                return res
+        except ConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        finally:
+            conn.close()
+            aconn.close()
 
 
 @app.get("/api/trades/{trade_id}")
 def api_get_trade_timeline(trade_id: str):
     conn = _conn()
     try:
+        tr = conn.execute("SELECT account_id FROM trades WHERE id = ?", (trade_id,)).fetchone()
+        if tr:
+            _require_account_access(tr["account_id"], write=False)
         return get_trade_timeline(conn, trade_id)
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=404, detail=str(exc))
     finally:
@@ -801,6 +1125,7 @@ def api_close_preview(trade_id: str, req: CloseTradeReq):
     try:
         return preview_close_trade(
             conn,
+            _inputs=trade_io.load(conn,trade_id=trade_id,preview=True),
             trade_id=trade_id,
             close_qty=d(req.close_qty),
             close_price=d(req.close_price),
@@ -816,83 +1141,188 @@ def api_close_preview(trade_id: str, req: CloseTradeReq):
 
 
 @app.post("/api/trades/{trade_id}/close")
-def api_close_trade(trade_id: str, req: CloseTradeReq):
-    conn = _conn()
-    try:
-        return close_trade(
-            conn,
-            trade_id=trade_id,
-            close_qty=d(req.close_qty),
-            close_price=d(req.close_price),
-            close_net_type=req.close_net_type,
-            total_fees=d(req.total_fees),
-            fees_unknown=req.fees_unknown,
-            executed_at=req.executed_at,
-            match_method=req.match_method,
-            specific_lot_id=req.specific_lot_id,
-            override_reason=req.override_reason,
-        )
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-    finally:
-        conn.close()
+def api_close_trade(trade_id: str, req: CloseTradeReq, request: Request):
+    idem_key = (request.headers.get("X-Idempotency-Key") or req.idempotency_key or "").strip() or None
+    owner_scope = _current_owner_scope()
+    req_hash = canonical_json_hash({"trade_id": trade_id, **req.model_dump(exclude={"idempotency_key"})})
+
+    with _LEDGER_WRITE_LOCK:
+        aconn = init_auth_db()
+        conn = _conn()
+        try:
+            data = trade_io.load(conn, trade_id=trade_id, idem=idem_key)
+            tr_row = data["trade"] if data is not None else conn.execute("SELECT account_id, status FROM trades WHERE id = ?", (trade_id,)).fetchone()
+            if not tr_row:
+                raise HTTPException(status_code=404, detail=f"找不到交易：{trade_id}")
+            acc_id = tr_row["account_id"]
+            _require_account_access(acc_id, write=True)
+
+            cached = lookup_idempotency(aconn, owner_scope, acc_id, idem_key, req_hash, _inputs=data)
+            if cached is not None:
+                return cached
+
+            # Concurrent optimistic check: verify current remaining qty before closing!
+            rem_row = data["rem"] if data is not None else conn.execute(
+                "SELECT COALESCE(SUM(CAST(remaining_qty AS REAL)), 0) AS rem FROM position_lots WHERE trade_id = ? AND status = 'OPEN'",
+                (trade_id,),
+            ).fetchone()
+            cur_rem = d(str(rem_row["rem"] if rem_row else 0))
+            if req.expected_remaining_qty is not None and cur_rem != d(req.expected_remaining_qty):
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"此持倉剩餘組數已由另一裝置更新（預期 {req.expected_remaining_qty} 組，實際剩餘 {cur_rem} 組），請先核對再提交",
+                )
+            if d(req.close_qty) > cur_rem:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"平倉組數（{req.close_qty}）超過目前可用餘量（{cur_rem} 組），可能已由另一裝置平倉",
+                )
+            if req.expected_ledger_version is not None:
+                cur_ver = data["version"] if data is not None else get_ledger_version(aconn, owner_scope, acc_id)["version"]
+                if int(req.expected_ledger_version) != int(cur_ver):
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"帳本版本已由另一裝置更新（v{req.expected_ledger_version} → v{cur_ver}），請先同步並核對差異",
+                    )
+
+            if pg.is_postgres_backend_enabled():
+                original=data["original"]
+                if not original: raise HTTPException(409,'找不到原成交')
+                legs=data["legs"]
+                dup=find_duplicate_or_similar_execution(conn,account_id=acc_id,broker="MANUAL",broker_execution_id=None,
+                    symbol=original["symbol"],action="CLOSE",net_type=req.close_net_type or ("DEBIT" if original["net_type"]=="CREDIT" else "CREDIT"),
+                    price=req.close_price,sets=req.close_qty,multiplier=original["multiplier"],total_fees=req.total_fees,
+                    executed_at=req.executed_at,legs=legs,_inputs=data)
+                if dup["classification"]!="NEW" and not req.independent_reason.strip():
+                    raise HTTPException(409,"疑似重複平倉，請先核對成交編號")
+            with trade_io.write(conn):
+                res = close_trade(
+                    conn,
+                    trade_id=trade_id,
+                    close_qty=d(req.close_qty),
+                    close_price=d(req.close_price),
+                    close_net_type=req.close_net_type,
+                    total_fees=d(req.total_fees),
+                    fees_unknown=req.fees_unknown,
+                    executed_at=req.executed_at,
+                    match_method=req.match_method,
+                    specific_lot_id=req.specific_lot_id,
+                    override_reason=req.override_reason,
+                    _inputs=data,
+                )
+                ver_info = bump_ledger_version(
+                    aconn,
+                    owner_scope,
+                    acc_id,
+                    event_type="TRADE_CLOSE", _inputs=data,
+                    trade_id=trade_id,
+                    summary={"close_qty": req.close_qty, "remaining_qty": res.get("remaining_trade_qty"),"independent_reason":req.independent_reason[:120]},
+                )
+                res["ledger_version"] = ver_info["version"]
+                save_idempotency(aconn, owner_scope, acc_id, idem_key, req_hash, trade_id, res)
+                return res
+        except ConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        finally:
+            conn.close()
+            aconn.close()
 
 
 @app.post("/api/trades/{trade_id}/roll")
 def api_roll_trade(trade_id: str, req: RollTradeReq):
-    conn = _conn()
-    try:
-        return roll_trade(
-            conn,
-            old_trade_id=trade_id,
-            close_qty=d(req.close_qty),
-            close_price=d_opt(req.close_price),
-            new_legs=req.new_legs,
-            new_net_type=req.new_net_type,
-            new_price=d_opt(req.new_price),
-            new_sets=d_opt(req.new_sets),
-            close_fees=d(req.close_fees),
-            open_fees=d(req.open_fees),
-            executed_at=req.executed_at,
-            net_roll_only_price=d_opt(req.net_roll_only_price),
-            net_roll_only_type=req.net_roll_only_type,
-        )
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-    finally:
-        conn.close()
+    with _LEDGER_WRITE_LOCK:
+        aconn = init_auth_db()
+        conn = _conn()
+        try:
+            tr = conn.execute("SELECT account_id FROM trades WHERE id = ?", (trade_id,)).fetchone()
+            if not tr:
+                raise HTTPException(status_code=404, detail="Trade not found")
+            _require_account_access(tr["account_id"], write=True)
+            res = roll_trade(
+                conn,
+                old_trade_id=trade_id,
+                close_qty=d(req.close_qty),
+                close_price=d_opt(req.close_price),
+                new_legs=req.new_legs,
+                new_net_type=req.new_net_type,
+                new_price=d_opt(req.new_price),
+                new_sets=d_opt(req.new_sets),
+                close_fees=d(req.close_fees),
+                open_fees=d(req.open_fees),
+                executed_at=req.executed_at,
+                net_roll_only_price=d_opt(req.net_roll_only_price),
+                net_roll_only_type=req.net_roll_only_type,
+            )
+            ver_info = bump_ledger_version(aconn, _current_owner_scope(), tr["account_id"], event_type="TRADE_ROLL", trade_id=trade_id)
+            res["ledger_version"] = ver_info["version"]
+            return res
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        finally:
+            conn.close()
+            aconn.close()
 
 
 @app.post("/api/trades/{trade_id}/settle")
 def api_settle_trade(trade_id: str, req: SettleTradeReq):
-    conn = _conn()
-    try:
-        return settle_trade(
-            conn,
-            trade_id=trade_id,
-            event_type=req.event_type,
-            confirmed_by=req.confirmed_by,
-            event_date=req.event_date,
-            underlying_price=d_opt(req.underlying_price),
-            qty=d_opt(req.qty),
-            fees=d(req.fees),
-            stock_trade_id_to_deliver=req.stock_trade_id_to_deliver,
-        )
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-    finally:
-        conn.close()
+    with _LEDGER_WRITE_LOCK:
+        aconn = init_auth_db()
+        conn = _conn()
+        try:
+            tr = conn.execute("SELECT account_id FROM trades WHERE id = ?", (trade_id,)).fetchone()
+            if not tr:
+                raise HTTPException(status_code=404, detail="Trade not found")
+            _require_account_access(tr["account_id"], write=True)
+            res = settle_trade(
+                conn,
+                trade_id=trade_id,
+                event_type=req.event_type,
+                confirmed_by=req.confirmed_by,
+                event_date=req.event_date,
+                underlying_price=d_opt(req.underlying_price),
+                qty=d_opt(req.qty),
+                fees=d(req.fees),
+                stock_trade_id_to_deliver=req.stock_trade_id_to_deliver,
+            )
+            ver_info = bump_ledger_version(aconn, _current_owner_scope(), tr["account_id"], event_type="TRADE_SETTLE", trade_id=trade_id)
+            res["ledger_version"] = ver_info["version"]
+            return res
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        finally:
+            conn.close()
+            aconn.close()
 
 
 @app.post("/api/executions/{execution_id}/reverse")
 def api_reverse_execution(execution_id: str, reason: str = Query("手動沖銷")):
-    conn = _conn()
-    try:
-        return reverse_execution(conn, execution_id, reason=reason)
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-    finally:
-        conn.close()
+    with _LEDGER_WRITE_LOCK:
+        aconn = init_auth_db()
+        conn = _conn()
+        try:
+            ex = conn.execute("SELECT account_id, trade_id FROM executions WHERE id = ?", (execution_id,)).fetchone()
+            if not ex:
+                raise HTTPException(status_code=404, detail="Execution not found")
+            _require_account_access(ex["account_id"], write=True)
+            res = reverse_execution(conn, execution_id, reason=reason)
+            ver_info = bump_ledger_version(aconn, _current_owner_scope(), ex["account_id"], event_type="EXECUTION_REVERSE", trade_id=ex["trade_id"])
+            res["ledger_version"] = ver_info["version"]
+            return res
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        finally:
+            conn.close()
+            aconn.close()
 
 
 @app.post("/api/quotes")
@@ -2306,22 +2736,30 @@ def api_csv_preview(req: CsvImportReq):
 
 @app.post("/api/import/csv/commit")
 def api_csv_commit(req: CsvImportReq):
-    conn = _conn()
-    try:
-        return commit_csv_import(
-            conn,
-            csv_text=req.csv_text,
-            account_id=req.account_id,
-            pool_id=req.pool_id,
-            format_type=req.format_type,
-            filename=req.filename,
-            column_mapping=req.column_mapping,
-            allow_suspect_duplicates=req.allow_suspect_duplicates,
-        )
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-    finally:
-        conn.close()
+    _require_account_access(req.account_id, write=True)
+    with _LEDGER_WRITE_LOCK:
+        aconn = init_auth_db()
+        conn = _conn()
+        try:
+            res = commit_csv_import(
+                conn,
+                csv_text=req.csv_text,
+                account_id=req.account_id,
+                pool_id=req.pool_id,
+                format_type=req.format_type,
+                filename=req.filename,
+                column_mapping=req.column_mapping,
+                allow_suspect_duplicates=req.allow_suspect_duplicates,
+            )
+            if int(res.get("imported_count", 0)) > 0:
+                ver_info = bump_ledger_version(aconn, _current_owner_scope(), req.account_id, event_type="CSV_IMPORT", summary={"imported": res.get("imported_count")})
+                res["ledger_version"] = ver_info["version"]
+            return res
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        finally:
+            conn.close()
+            aconn.close()
 
 
 @app.get("/api/import/batches")
@@ -2339,17 +2777,30 @@ def api_list_batches(account_id: Optional[str] = Query(None)):
 
 @app.post("/api/import/batches/{batch_id}/rollback")
 def api_rollback_batch(batch_id: str):
-    conn = _conn()
-    try:
-        return rollback_import_batch(conn, batch_id)
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-    finally:
-        conn.close()
+    with _LEDGER_WRITE_LOCK:
+        aconn = init_auth_db()
+        conn = _conn()
+        try:
+            batch = conn.execute("SELECT account_id FROM import_batches WHERE id = ?", (batch_id,)).fetchone()
+            if not batch:
+                raise HTTPException(status_code=404, detail=f"Import batch not found: {batch_id}")
+            _require_account_access(batch["account_id"], write=True)
+            res = rollback_import_batch(conn, batch_id)
+            ver_info = bump_ledger_version(aconn, _current_owner_scope(), batch["account_id"], event_type="IMPORT_ROLLBACK", summary={"batch_id": batch_id})
+            res["ledger_version"] = ver_info["version"]
+            return res
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        finally:
+            conn.close()
+            aconn.close()
 
 
 @app.get("/api/export/csv", response_class=PlainTextResponse)
 def api_export_csv(account_id: Optional[str] = Query(None)):
+    _require_account_access(account_id or "ACC_LIVE", write=False)
     conn = _conn()
     try:
         return export_executions_csv(conn, account_id)
@@ -2359,6 +2810,8 @@ def api_export_csv(account_id: Optional[str] = Query(None)):
 
 @app.get("/api/export/json")
 def api_export_json():
+    if is_private_auth_enabled() and CURRENT_AUTH_SESSION.get() is None:
+        raise HTTPException(status_code=401, detail="請先登入私人帳戶才可匯出完整帳本")
     conn = _conn()
     try:
         return export_versioned_json(conn)
@@ -2368,12 +2821,18 @@ def api_export_json():
 
 @app.post("/api/backup")
 def api_manual_backup():
+    if is_private_auth_enabled() and CURRENT_AUTH_SESSION.get() is None:
+        raise HTTPException(status_code=401, detail="請先登入私人帳戶才可建立備份")
+    if is_postgres_backend_enabled():
+        raise HTTPException(status_code=409, detail="雲端 PostgreSQL 模式不支援本機 SQLite 檔案備份；請使用「下載加密備份 (.wbenc.json)」或「匯出版本化 JSON 備份」。")
     path = backup_db(_current_db_path(), label="manual")
     return {"backup_path": str(path) if path else None}
 
 
 @app.post("/api/restore/json/preview")
 def api_restore_preview(payload: Dict[str, Any]):
+    if is_private_auth_enabled() and CURRENT_AUTH_SESSION.get() is None:
+        raise HTTPException(status_code=401, detail="請先登入私人帳戶才可預覽還原")
     conn = _conn()
     try:
         return preview_json_restore(conn, payload)
@@ -2385,18 +2844,31 @@ def api_restore_preview(payload: Dict[str, Any]):
 
 @app.post("/api/restore/json/commit")
 def api_restore_commit(payload: Dict[str, Any]):
-    conn = _conn()
-    try:
-        return restore_versioned_json(conn, payload)
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-    finally:
-        conn.close()
+    if is_private_auth_enabled() and CURRENT_AUTH_SESSION.get() is None:
+        raise HTTPException(status_code=401, detail="請先登入私人帳戶才可執行還原")
+    if is_postgres_backend_enabled():
+        raise HTTPException(
+            status_code=409,
+            detail="雲端 PostgreSQL 模式禁止破壞性覆蓋還原，請改用「V2.4.0 非破壞安全合併」（/api/migration/merge），確保不遺失現有雲端交易。",
+        )
+    with _LEDGER_WRITE_LOCK:
+        aconn = init_auth_db()
+        conn = _conn()
+        try:
+            res = restore_versioned_json(conn, payload)
+            bump_ledger_version(aconn, _current_owner_scope(), "ACC_LIVE", event_type="JSON_RESTORE")
+            return res
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        finally:
+            conn.close()
+            aconn.close()
 
 
 @app.post("/api/reconcile")
 def api_reconcile(req: ReconcileReq):
     conn = _conn()
+    if pg.ACTIVE.get() is not None: pg.ACTIVE.get().changed.add(req.account_id)
     try:
         bs = {k: d(v) for k, v in (req.broker_shares or {}).items()} if req.broker_shares is not None else None
         bc = {k: d(v) for k, v in (req.broker_contracts or {}).items()} if req.broker_contracts is not None else None
@@ -2415,6 +2887,598 @@ def api_reconcile(req: ReconcileReq):
         raise HTTPException(status_code=400, detail=str(exc))
     finally:
         conn.close()
+
+
+# ---------- V2.4.0 Private Auth, Devices, Cross-Device Sync (SSE), Assisted Entry, Encrypted Backup & Safe Migration ----------
+
+class OtpRequestModel(BaseModel):
+    email: str
+    device_label: str = 'Web Browser'
+
+
+class OtpVerifyModel(BaseModel):
+    email: str
+    code: str
+    device_label: str = "Web Browser"
+
+
+class PreferenceUpdateModel(BaseModel):
+    last_account_id: str
+
+
+class AssistedParseModel(BaseModel):
+    raw_text: str
+
+
+class AssistedClaimModel(BaseModel):
+    pairing_code: str
+
+
+class AssistedApproveModel(BaseModel):
+    payload_hash: str
+    payload_version: int = 1
+    target_account_id: str = "ACC_LIVE"
+    close_trade_id: Optional[str] = None
+    expected_ledger_version: Optional[int] = None
+    idempotency_key: Optional[str] = None
+    confirm_independent_fill: bool = False
+
+
+class EncryptedBackupReq(BaseModel):
+    passphrase: str
+
+
+class DecryptBackupReq(BaseModel):
+    encrypted_bundle: Dict[str, Any]
+    passphrase: str
+    target_account_id: Optional[str] = None
+
+
+class SafeMigrationReq(BaseModel):
+    snapshot_payload: Dict[str, Any]
+    target_account_id: Optional[str] = None
+    allow_suspect_duplicates: bool = False
+
+
+@app.get("/api/auth/status")
+def api_auth_status():
+    sess = CURRENT_AUTH_SESSION.get()
+    prov = get_auth_provider()
+    storage_info = {"backend": "postgres" if is_postgres_backend_enabled() else "sqlite_isolated"}
+    if is_postgres_backend_enabled():
+        try:
+            storage_info = check_postgres_health()
+        except CloudStorageUnavailableError as exc:
+            storage_info = {"backend": "postgres", "status": "unavailable", "detail": str(exc)}
+    if not sess:
+        return {
+            "authenticated": False,
+            "private_auth_enabled": is_private_auth_enabled(),
+            "provider": prov,
+            "is_cloud_auth": prov == "supabase",
+            "otp_length": get_otp_digit_length(prov),
+            "magic_link": magic_link.enabled(),
+            "storage": storage_info,
+            "user": None,
+            "csrf_token": None,
+            "last_account_id": "ACC_DEMO",
+        }
+    return {
+        "authenticated": True,
+        "private_auth_enabled": is_private_auth_enabled(),
+        "provider": prov,
+        "is_cloud_auth": prov == "supabase",
+        "otp_length": get_otp_digit_length(prov),
+        "storage": storage_info,
+        "session_id": sess["session_id"],
+        "csrf_token": sess["csrf_token"],
+        "device_label": sess["device_label"],
+        "user": {"id": sess["user_id"], "email": sess["email"], "role": sess["role"]},
+        "last_account_id": sess["last_account_id"],
+    }
+
+
+@app.post("/api/auth/request-otp")
+def api_auth_request_otp(req: OtpRequestModel, request: Request, response: Response):
+    aconn = init_auth_db()
+    try:
+        if magic_link.enabled():
+            return magic_link.start(aconn, request, response, req.email, req.device_label)
+        return request_email_otp(aconn, req.email)
+    except (HTTPException, CloudStorageUnavailableError):
+        raise
+    except OtpRateLimitError as exc:
+        return JSONResponse(
+            status_code=429,
+            headers={"Retry-After": str(exc.retry_after_seconds)},
+            content={
+                "detail": str(exc),
+                "code": "OTP_RATE_LIMITED",
+                "retry_after_seconds": exc.retry_after_seconds,
+                "can_enter_existing_otp": True,
+            },
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail="電郵服務暫時不可用")
+    finally:
+        aconn.close()
+
+
+@app.post("/api/auth/verify-otp")
+def api_auth_verify_otp(req: OtpVerifyModel, request: Request, response: Response):
+    aconn = init_auth_db()
+    try:
+        if magic_link.enabled():
+            raise HTTPException(409, '請使用本機測試登入連結')
+        info, raw_token = verify_email_otp_and_create_session(
+            aconn,
+            req.email,
+            req.code,
+            device_label=req.device_label,
+            user_agent=request.headers.get("user-agent", ""),
+        )
+        return _attach_session(info, raw_token, request, response)
+    except PermissionError as exc:
+        raise HTTPException(status_code=401, detail=str(exc))
+    except (OSError,RuntimeError) as exc:
+        if isinstance(exc,CloudStorageUnavailableError):raise
+        raise HTTPException(502,'登入服務暫時不可用')
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    finally:
+        aconn.close()
+
+
+def _attach_session(info, raw_token, request, response):
+    if is_postgres_backend_enabled():
+        u=pg.current()
+        u.lock('owner:'+info['user']['id'])
+        _pg_ledger(u)
+    else:
+        lconn = init_db(get_user_ledger_db_path(info["user"]["id"]))
+        try: ensure_initial_accounts(lconn)
+        finally: lconn.close()
+    info['private_auth_enabled']=is_private_auth_enabled()
+
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=raw_token,
+        httponly=True,
+        samesite="lax",
+        secure=_is_https_request(request),
+        max_age=60 * 60 * 24 * int(os.environ.get("WORKBENCH_SESSION_ABSOLUTE_DAYS", "14")),
+        path="/",
+    )
+    return info
+
+
+@app.get(magic_link.CALLBACK, include_in_schema=False)
+def magic_callback(request: Request):
+    return magic_link.page(request)
+
+
+@app.post(magic_link.FINISH, include_in_schema=False)
+async def magic_finish(request: Request, response: Response):
+    if not magic_link.enabled():
+        raise HTTPException(404)
+    if CURRENT_AUTH_SESSION.get():
+        raise HTTPException(409, '已有帳戶登入')
+    if request.headers.get('content-type','').split(';')[0] != 'application/json':
+        raise HTTPException(400)
+    u = pg.current()
+    try:
+        body = await request.json()
+        if not isinstance(body, dict) or set(body) != {'code'}:
+            raise PermissionError
+        info, raw_token = await asyncio.to_thread(magic_link.finish, u, request, body['code'])
+        await asyncio.to_thread(_attach_session, info, raw_token, request, response)
+        response.delete_cookie(magic_link.COOKIE, path=magic_link.FINISH)
+        return {'authenticated': True}
+    except (PermissionError, ValueError):
+        u.rollback()
+        raise HTTPException(401, '登入連結無效、過期或瀏覽器不符') from None
+    except Exception:
+        u.rollback()
+        raise
+
+
+@app.post("/api/auth/logout")
+def api_auth_logout(request: Request, response: Response):
+    sess = CURRENT_AUTH_SESSION.get()
+    if sess:
+        aconn = init_auth_db()
+        try:
+            revoke_session(aconn, sess["user_id"], sess["session_id"])
+        finally:
+            aconn.close()
+    response.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
+    return {"logged_out": True}
+
+
+@app.get("/api/auth/sessions")
+def api_auth_list_sessions():
+    sess = _require_authenticated_session()
+    aconn = init_auth_db()
+    try:
+        return {"sessions": list_user_sessions(aconn, sess["user_id"], sess["session_id"])}
+    finally:
+        aconn.close()
+
+
+@app.post("/api/auth/sessions/revoke-others")
+def api_auth_revoke_others():
+    sess = _require_authenticated_session()
+    aconn = init_auth_db()
+    try:
+        cnt = revoke_other_sessions(aconn, sess["user_id"], sess["session_id"])
+        return {"revoked_count": cnt}
+    finally:
+        aconn.close()
+
+
+@app.post("/api/auth/sessions/{session_id}/revoke")
+def api_auth_revoke_one(session_id: str):
+    sess = _require_authenticated_session()
+    aconn = init_auth_db()
+    try:
+        ok = revoke_session(aconn, sess["user_id"], session_id)
+        return {"revoked": ok, "session_id": session_id}
+    finally:
+        aconn.close()
+
+
+@app.put("/api/auth/preferences")
+def api_auth_update_prefs(req: PreferenceUpdateModel):
+    sess = _require_authenticated_session()
+    aconn = init_auth_db()
+    try:
+        set_last_account_preference(aconn, sess["user_id"], req.last_account_id)
+        return {"saved": True, "last_account_id": req.last_account_id}
+    finally:
+        aconn.close()
+
+
+@app.get("/api/sync/version")
+def api_sync_version(account_id: str = Query("ACC_LIVE")):
+    _require_account_access(account_id, write=False)
+    aconn = init_auth_db()
+    try:
+        return get_ledger_version(aconn, _current_owner_scope(), account_id)
+    finally:
+        aconn.close()
+
+
+@app.get("/api/sync/events")
+def api_sync_events(account_id: str = Query("ACC_LIVE"), since_version: int = Query(0)):
+    _require_account_access(account_id, write=False)
+    aconn = init_auth_db()
+    try:
+        cur = get_ledger_version(aconn, _current_owner_scope(), account_id)
+        evs = get_ledger_events_since(aconn, _current_owner_scope(), account_id, since_version)
+        return {"current_version": cur["version"], "updated_at": cur["updated_at"], "events": evs}
+    finally:
+        aconn.close()
+
+
+@app.get("/api/sync/stream")
+async def api_sync_stream(request: Request, account_id: str = Query("ACC_LIVE"), since_version: int = Query(0)):
+    """Authorized same-origin SSE backed by durable ledger_events table (works across multiple workers!)."""
+    _require_account_access(account_id, write=False)
+    owner_scope = _current_owner_scope()
+    raw_sess_cookie = request.cookies.get(SESSION_COOKIE_NAME)
+    auth_sess = CURRENT_AUTH_SESSION.get()
+    require_live_session = auth_sess is not None or is_private_auth_enabled()
+
+    async def event_gen():
+        last_ver = since_version
+        ticks = 0
+        aconn0 = init_auth_db()
+        try:
+            cur0 = get_ledger_version(aconn0, owner_scope, account_id)
+            if cur0["version"] > last_ver:
+                last_ver = cur0["version"]
+            yield f"event: connected\ndata: {json.dumps(cur0, ensure_ascii=False)}\n\n"
+        finally:
+            aconn0.close()
+
+        while True:
+            if await request.is_disconnected():
+                break
+            await asyncio.sleep(0.35)
+            ticks += 1
+            aconn = init_auth_db()
+            try:
+                if require_live_session and raw_sess_cookie:
+                    if resolve_session(aconn, raw_sess_cookie) is None:
+                        yield f"event: auth_revoked\ndata: {json.dumps({'reason': 'session_revoked'})}\n\n"
+                        break
+                evs = get_ledger_events_since(aconn, owner_scope, account_id, last_ver)
+                for ev in evs:
+                    last_ver = max(last_ver, int(ev["version"]))
+                    yield f"event: ledger_update\ndata: {json.dumps(ev, ensure_ascii=False)}\n\n"
+                if ticks % 40 == 0:
+                    yield f"event: heartbeat\ndata: {json.dumps({'version': last_ver, 'ts': format_utc(now_utc())})}\n\n"
+            finally:
+                aconn.close()
+
+    def pg_tick(ver,first):
+        with pg.transaction() as unit:
+            session=resolve_session(unit,raw_sess_cookie,touch=False,lock='shared')
+            if (not session or not auth_sess or session['user_id']!=owner_scope
+                    or session['session_id']!=auth_sess['session_id']):return None
+            if first:return get_ledger_version(unit,owner_scope,account_id)
+            events=get_ledger_events_since(unit,owner_scope,account_id,ver)
+            # Default view only. Never persist the dashboard in ledger_events.
+            # Empty ticks return immediately. A gap or large view uses the usual GET.
+            if (len(events)==1 and events[0]['version']==ver+1
+                    and events[0]['account_id']==account_id):
+                from fastapi.encoders import jsonable_encoder
+                token=CURRENT_AUTH_SESSION.set(session)
+                try:
+                    unit.seeded=True  # streaming must never initialize accounts
+                    dash=jsonable_encoder(api_dashboard(account_id,None,None,'ALL',None,None))
+                finally:
+                    CURRENT_AUTH_SESSION.reset(token)
+                if (dash['ledger_version']==events[0]['version'] and dash['account']['id']==account_id
+                        and len(json.dumps(dash,allow_nan=False))<=131072):
+                    events[0].update(dashboard=dash,session_id=session['session_id'])
+            return events
+
+    async def pg_stream():
+        ver=since_version
+        first=True
+        ticks=0
+        while not await request.is_disconnected():
+            try:
+                data=await asyncio.to_thread(pg_tick,ver,first)
+            except (CloudStorageUnavailableError,HTTPException,ValueError):
+                yield 'event: unavailable\ndata: {}\n\n'
+                break
+            if data is None:
+                yield 'event: auth_revoked\ndata: {}\n\n'
+                break
+            if first:
+                ver=data['version']
+                first=False
+                yield f"event: connected\ndata: {json.dumps(data)}\n\n"
+            else:
+                for item in data:
+                    ver=item['version']
+                    yield f"event: ledger_update\ndata: {json.dumps(item)}\n\n"
+                if ticks%30==0:yield 'event: heartbeat\ndata: {}\n\n'
+            ticks+=1
+            await asyncio.sleep(.35)
+
+    return StreamingResponse(
+        pg_stream() if is_postgres_backend_enabled() else event_gen(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-store, private, max-age=0",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+# ---------- AI Assisted Entry（「協助記帳」&「核對代記」）----------
+
+@app.post("/api/assisted/parse-text")
+def api_assisted_parse_text(req: AssistedParseModel):
+    try:
+        parsed = parse_structured_assisted_text(req.raw_text)
+        enriched = validate_and_enrich_assisted_payload(parsed)
+        return {"valid": True, "payload": enriched}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/assisted/drafts")
+def api_assisted_create_draft(payload: Dict[str, Any], request: Request, response: Response):
+    aconn = init_auth_db()
+    try:
+        raw_input = payload
+        if isinstance(payload, dict) and payload.get("raw_text") and not payload.get("legs"):
+            raw_input = parse_structured_assisted_text(str(payload["raw_text"]))
+        existing_origin = request.cookies.get(ASSIST_ORIGIN_COOKIE_NAME)
+        res, raw_origin = create_assisted_draft(aconn, raw_input, origin_token=existing_origin)
+        response.set_cookie(
+            key=ASSIST_ORIGIN_COOKIE_NAME,
+            value=raw_origin,
+            httponly=True,
+            samesite="lax",
+            secure=_is_https_request(request),
+            max_age=60 * 30,
+            path="/",
+        )
+        return res
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    finally:
+        aconn.close()
+
+
+@app.get("/api/assisted/drafts/{request_id}/status")
+def api_assisted_draft_status(request_id: str, request: Request):
+    aconn = init_auth_db()
+    try:
+        return get_origin_draft_status(aconn, request_id, request.cookies.get(ASSIST_ORIGIN_COOKIE_NAME))
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    finally:
+        aconn.close()
+
+
+@app.post("/api/assisted/drafts/{request_id}/confirm-origin")
+def api_assisted_confirm_origin(request_id: str, request: Request):
+    aconn = init_auth_db()
+    try:
+        return confirm_origin_phrase(aconn, request_id, request.cookies.get(ASSIST_ORIGIN_COOKIE_NAME))
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    finally:
+        aconn.close()
+
+
+@app.post("/api/assisted/drafts/{request_id}/reject")
+def api_assisted_origin_reject(request_id: str, request: Request):
+    aconn = init_auth_db()
+    try:
+        return reject_assisted_entry(aconn, request_id, origin_token=request.cookies.get(ASSIST_ORIGIN_COOKIE_NAME))
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except ConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    finally:
+        aconn.close()
+
+
+@app.post("/api/assisted/pair/claim")
+def api_assisted_claim(req: AssistedClaimModel):
+    sess = _require_authenticated_session()
+    aconn = init_auth_db()
+    try:
+        return claim_pairing_code(aconn, sess["user_id"], req.pairing_code)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    finally:
+        aconn.close()
+
+
+@app.get("/api/assisted/pair/{request_id}/preview")
+def api_assisted_preview(request_id: str, target_account_id: str = Query("ACC_LIVE")):
+    sess = _require_authenticated_session()
+    aconn = init_auth_db()
+    conn = _conn()
+    try:
+        return get_owner_assisted_preview(aconn, conn, sess["user_id"], request_id, target_account_id=target_account_id)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    finally:
+        conn.close()
+        aconn.close()
+
+
+@app.post("/api/assisted/pair/{request_id}/approve")
+def api_assisted_approve(request_id: str, req: AssistedApproveModel, request: Request):
+    sess = _require_authenticated_session()
+    idem_key = (request.headers.get("X-Idempotency-Key") or req.idempotency_key or "").strip() or None
+    with _LEDGER_WRITE_LOCK:
+        aconn = init_auth_db()
+        conn = _conn()
+        try:
+            return approve_assisted_entry(
+                aconn,
+                conn,
+                sess["user_id"],
+                request_id,
+                expected_payload_hash=req.payload_hash,
+                expected_payload_version=req.payload_version,
+                target_account_id=req.target_account_id,
+                close_trade_id=req.close_trade_id,
+                expected_ledger_version=req.expected_ledger_version,
+                idempotency_key=idem_key,
+                confirm_independent_fill=req.confirm_independent_fill,
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc))
+        except ConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        finally:
+            conn.close()
+            aconn.close()
+
+
+@app.post("/api/assisted/pair/{request_id}/reject")
+def api_assisted_owner_reject(request_id: str):
+    sess = _require_authenticated_session()
+    aconn = init_auth_db()
+    try:
+        return reject_assisted_entry(aconn, request_id, owner_user_id=sess["user_id"])
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except ConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    finally:
+        aconn.close()
+
+
+# ---------- Encrypted Backup & Safe Non-Destructive Cloud Migration ----------
+
+@app.post("/api/backup/encrypted")
+def api_encrypted_backup(req: EncryptedBackupReq):
+    if is_private_auth_enabled() and CURRENT_AUTH_SESSION.get() is None:
+        raise HTTPException(status_code=401, detail="請先登入私人帳戶才可下載加密備份")
+    conn = _conn()
+    try:
+        return create_encrypted_backup(conn, req.passphrase, owner_label=_current_owner_scope()[:16])
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    finally:
+        conn.close()
+
+
+@app.post("/api/backup/encrypted/decrypt-preview")
+def api_encrypted_backup_decrypt_preview(req: DecryptBackupReq):
+    if is_private_auth_enabled() and CURRENT_AUTH_SESSION.get() is None:
+        raise HTTPException(status_code=401, detail="請先登入私人帳戶才可解密預覽備份")
+    conn = _conn()
+    try:
+        plain = decrypt_and_verify_backup(req.encrypted_bundle, req.passphrase)
+        mig_preview = preview_safe_migration(conn, plain, target_account_id=req.target_account_id)
+        return {"decrypted": True, "snapshot": plain, "migration_preview": mig_preview}
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    finally:
+        conn.close()
+
+
+@app.post("/api/migration/preview")
+def api_migration_preview(req: SafeMigrationReq):
+    if is_private_auth_enabled() and CURRENT_AUTH_SESSION.get() is None:
+        raise HTTPException(status_code=401, detail="請先登入私人帳戶才可預覽舊帳遷移")
+    conn = _conn()
+    try:
+        return preview_safe_migration(conn, req.snapshot_payload, target_account_id=req.target_account_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    finally:
+        conn.close()
+
+
+@app.post("/api/migration/merge")
+def api_migration_merge(req: SafeMigrationReq):
+    if is_private_auth_enabled() and CURRENT_AUTH_SESSION.get() is None:
+        raise HTTPException(status_code=401, detail="請先登入私人帳戶才可合併遷移舊帳")
+    with _LEDGER_WRITE_LOCK:
+        aconn = init_auth_db()
+        conn = _conn()
+        try:
+            res = commit_safe_migration(
+                conn,
+                req.snapshot_payload,
+                target_account_id=req.target_account_id,
+                allow_suspect_duplicates=req.allow_suspect_duplicates,
+            )
+            for acc in res.get("changed_accounts",[]):
+                ver = bump_ledger_version(aconn, _current_owner_scope(), acc, event_type="MIGRATION_MERGE", summary={"merged": res["merged_count"]})
+                res["ledger_version"] = ver["version"]
+            return res
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        finally:
+            conn.close()
+            aconn.close()
 
 
 # ---------- Static Frontend Serving ----------

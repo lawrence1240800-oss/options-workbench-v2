@@ -1,5 +1,6 @@
-import { api, closeModal, downloadTextFile, esc, fmtUsd, openModal, pnlClass, showToast } from './api.js?v=2.3.4';
-import { clearOrderCheckVerification, getDefaultExpiryNy, initOrderCheck, loadStrategyIntoOrderCheck, runOrderCheck } from './order_check.js?v=2.3.4';
+import { invalidateRequests, api, closeModal, downloadTextFile, esc, fmtUsd, makeIdempotencyKey, openModal, pnlClass, setCsrfToken, showToast } from './api.js?v=2.4.0';
+import { clearOrderCheckSessionDraft, clearOrderCheckVerification, getDefaultExpiryNy, initOrderCheck, loadStrategyIntoOrderCheck, runOrderCheck } from './order_check.js?v=2.4.0';
+import { clearPrivacyShield, invalidatePrivatePreview, bindV24CloudUi, noteLocalCommitVersion, startSyncStream, stopSyncStream, updateAuthHeaderUi } from './v24_cloud.js?v=2.4.0';
 
 const LOCAL_AUTOSAVE_KEY = 'wb_local_autosave_v2_1';
 
@@ -8,6 +9,23 @@ DEMO,E1,TR1,2026-10-05T10:10:00-04:00,TEST,2026-11-20,SHORT_100P_LONG_95P,OPEN,C
 DEMO,E2,TR1,2026-10-07T11:15:00-04:00,TEST,2026-11-20,SHORT_100P_LONG_95P,CLOSE,DEBIT,0.40,1,100,1.00
 DEMO,E3,TR1,2026-10-09T14:05:00-04:00,TEST,2026-11-20,SHORT_100P_LONG_95P,CLOSE,DEBIT,0.30,1,100,1.00`;
 
+let dashboardSeq=0;
+function clearScope(){
+  invalidateRequests();
+  stopSyncStream();
+  dashboardSeq++;
+  invalidatePrivatePreview();
+  state.poolId='';
+  state.dashboard=null;
+  for (const id of ['positionsContainer','alertsList','conceptBrokerBody','conceptCashBody','conceptBudgetBody',
+    'poolsList','importBatchesList','monthlyStatementTable','firstOpenMonthTable','ruleCardsList','kpiUsed','kpiAvail',
+    'kpiRealized','kpiUnrealized','kpiUnrealizedSub','calendarSummary','reviewTiers','reviewComparisons','strategyCoverageList','modalTitle','selPool','impPool','selParentPool','szPool','selAccount']){
+      document.getElementById(id)?.replaceChildren();
+  }
+  for (const el of document.querySelectorAll('form'))el.reset();
+  document.getElementById('fltSearch').value='';
+  clearOrderCheckSessionDraft('登出');
+}
 const state = {
   accountId: 'ACC_DEMO',
   poolId: '',
@@ -18,7 +36,24 @@ const state = {
   ruleCards: [],
   health: null,
   security: null,
+  auth: null,
 };
+
+async function loadAuthStatus(startup = null) {
+  try {
+    const auth = startup?.auth ?? await api('/api/auth/status');
+    state.auth = auth;
+    setCsrfToken(auth.authenticated ? auth.csrf_token : null);
+    updateAuthHeaderUi(auth);
+    if (auth.authenticated && auth.last_account_id) {
+      state.accountId = auth.last_account_id;
+    } else if (auth.private_auth_enabled && !auth.authenticated) {
+      state.accountId = 'ACC_DEMO';
+    }
+  } catch (_) {
+    state.auth = { authenticated: false };
+  }
+}
 
 async function bootstrap() {
   initDefaultUiPreferences();
@@ -26,13 +61,80 @@ async function bootstrap() {
   bindGlobalControls();
   bindCapitalForms();
   bindImportExport();
+  bindV24CloudUi({
+    getAuth: () => state.auth,
+    onLoggedIn: async (authRes) => {
+      clearScope();
+      state.auth = authRes;
+      setCsrfToken(authRes.csrf_token);
+      updateAuthHeaderUi(authRes);
+      await loadStrategiesAndRules();
+      await loadAccounts();
+      const targetAcc = authRes.last_account_id || 'ACC_LIVE';
+      const sel = document.getElementById('selAccount');
+      if (sel && Array.from(sel.options).some((o) => o.value === targetAcc)) {
+        state.accountId = targetAcc;
+        sel.value = targetAcc;
+      }
+      await refreshAllViews();
+      startSyncStream(state.accountId, state.dashboard?.ledger_version || 0);
+    },
+    onLoggedOut: async () => {
+      clearScope();
+      state.auth = { authenticated: false, private_auth_enabled: state.auth?.private_auth_enabled };
+      state.accountId = 'ACC_DEMO';
+      state.dashboard = null;
+      const pc = document.getElementById('positionsContainer');
+      if (pc) pc.innerHTML = '';
+      updateAuthHeaderUi(state.auth);
+      clearPrivacyShield();
+      switchTab('dashboard');
+      await loadAccounts();
+      await loadStrategiesAndRules();
+      await refreshAllViews();
+      updateAuthHeaderUi(state.auth);
+    },
+    onRemoteLedgerUpdate: async (ev) => {
+      if (ev && ev.account_id && ev.account_id !== state.accountId) return;
+      const snap=ev?.dashboard;
+      const useSnapshot=state.auth?.authenticated && ev?.trigger==='ledger_update' &&
+        snap?.account?.id===state.accountId && snap.ledger_version===ev.version;
+      await refreshDashboard(useSnapshot ? {initial:state.accountId,dashboard:snap,stream:true} : null);
+      if (document.getElementById('tab-calendar')?.classList.contains('active')) {
+        await refreshCalendarAndReview();
+      }
+      return state.dashboard?.ledger_version ?? -1;
+    },
+    switchToAccount: async (accId) => {
+      const sel = document.getElementById('selAccount');
+      if (!sel || !Array.from(sel.options).some((o) => o.value === accId)) return;
+      if(accId===state.accountId)return;
+      clearScope();
+      state.accountId = accId;
+      await loadAccounts();
+      sel.value = accId;
+      state.poolId = '';
+      clearOrderCheckSessionDraft('戶口已切換');
+      clearOrderCheckVerification('戶口已切換');
+      if (state.auth?.authenticated) {
+        api('/api/auth/preferences', { method: 'PUT', body: { last_account_id: accId } }).catch(() => {});
+      }
+      await refreshAllViews();
+      startSyncStream(state.accountId, state.dashboard?.ledger_version || 0);
+    },
+  });
 
-  await refreshHealth();
-  await loadSecurityStatus();
-  await loadStrategiesAndRules();
-  await loadAccounts();
-  await refreshAllViews();
+  const startup = await api('/api/startup');
+  await refreshHealth(startup);
+  await loadAuthStatus(startup);
+  await loadSecurityStatus(startup);
+  await loadAccounts(startup);
+  await loadStrategiesAndRules(startup);
+  await refreshDashboard(startup);
+  // Calendar, review and imports are fetched on navigation to their respective tabs.
+  startSyncStream(state.accountId, state.dashboard?.ledger_version || 0);
   await checkLocalAutosaveRecovery();
+  document.documentElement.dataset.workbenchReady = "1";
 }
 
 function initDefaultUiPreferences() {
@@ -111,7 +213,7 @@ function bindNavigation() {
 }
 
 function openMoreMenuModal() {
-  const ver = state.health?.version || '2.3.4';
+  const ver = state.health?.version || '2.4.0';
   openModal(`更多功能（V${ver}）`, `
     <div style="display:flex;flex-direction:column;gap:10px;">
       <button type="button" class="btn btn-secondary" data-go-tab="strategies">📚 策略選擇庫（S01–S14 &amp; 課堂規則）</button>
@@ -148,11 +250,25 @@ function switchTab(tabId) {
 
 function bindGlobalControls() {
   document.getElementById('selAccount').addEventListener('change', async (e) => {
-    state.accountId = e.target.value;
+    const next=e.target.value;
+    clearScope();
+    state.accountId = next;
+    await loadAccounts();
     state.poolId = '';
+    clearOrderCheckSessionDraft('戶口已切換');
     clearOrderCheckVerification('戶口已切換');
+    if (state.auth?.authenticated) {
+      api('/api/auth/preferences', { method: 'PUT', body: { last_account_id: state.accountId } }).catch(() => {});
+    }
     await refreshAllViews();
-    runOrderCheck();
+    startSyncStream(state.accountId, state.dashboard?.ledger_version || 0);
+    initOrderCheck(
+      state.strategies,
+      (prefill) => openNewTradeModal(prefill),
+      state.health,
+      () => state.accountId,
+      () => (state.auth?.user?.id || localStorage.getItem('wb_workspace_id') || 'anon'),
+    );
   });
   document.getElementById('selPool').addEventListener('change', async (e) => {
     state.poolId = e.target.value;
@@ -177,10 +293,14 @@ function bindGlobalControls() {
   });
 }
 
-async function refreshHealth() {
-  const h = await api('/api/health');
+async function refreshHealth(startup = null) {
+  const h = startup?.health ?? await api('/api/health');
   state.health = h;
-  const ver = h.version || '2.3.4';
+  if(h.storage_backend==='postgres'){
+    for(const id of ['btnManualBackup','btnPreviewRestore','btnCommitRestore','restoreJsonText'])document.getElementById(id)?.classList.add('hidden');
+    document.getElementById('restoreOutput').textContent='私人帳本只接受下方預覽及非破壞合併。';
+  }
+  const ver = h.version || '2.4.0';
   document.title = `Lawrence 期權策略工作台 V${ver}`;
   document.querySelectorAll('.js-app-version').forEach((el) => {
     el.textContent = `V${ver}`;
@@ -189,22 +309,22 @@ async function refreshHealth() {
     `紐約時間：${h.times.ny} ｜ Las Vegas：${h.times.las_vegas} ｜ V${ver}（多用戶空間隔離｜無自動下單）`;
 }
 
-async function loadSecurityStatus() {
+async function loadSecurityStatus(startup = null) {
   try {
-    const sec = await api('/api/security/status');
+    const sec = startup?.security ?? await api('/api/security/status');
     state.security = sec;
     const badge = document.getElementById('secModeBadge');
     const body = document.getElementById('securityStatusBody');
     if (badge) {
-      badge.textContent = sec.isolation_mode === 'MULTI_USER_WORKSPACE' ? '多用戶獨立空間已啟用 ✓' : '本機單人＋支援多空間隔離 ✓';
+      badge.textContent = sec.isolation_mode === 'PRIVATE_POSTGRES' ? '私人帳本 · PostgreSQL' : sec.isolation_mode === 'MULTI_USER_WORKSPACE' ? '多用戶獨立空間已啟用 ✓' : '本機單人＋支援多空間隔離 ✓';
     }
     if (body) {
       body.innerHTML = `
         <div class="kv-row"><span>版本 / 工作空間代碼</span><span class="mono">V${esc(sec.version)} ｜ ${esc(sec.workspace_id_masked)}</span></div>
-        <div class="kv-row"><span>不同使用者／朋友開啟網址資料隔離</span><strong class="val-pos">完全隔離（每瀏覽器獨立 SQLite 檔案，朋友看不到你的交易）</strong></div>
+        <div class="kv-row"><span>不同使用者／朋友開啟網址資料隔離</span><strong class="val-pos">${sec.isolation_mode === 'PRIVATE_POSTGRES' ? '訪客只看示範帳本，登入後按身份讀取私人帳本' : '每個瀏覽器使用獨立 SQLite 工作空間'}</strong></div>
         <div class="kv-row"><span>Demo / Paper / Live 帳戶分離</span><strong class="val-pos">完全獨立（實盤與模擬盤預設空白，絕不混帳）</strong></div>
         <div class="kv-row"><span>API Key / Token 暴露與自動落單</span><strong class="val-pos">零第三方金鑰暴露｜絕不連接券商自動下單</strong></div>
-        <div class="kv-row"><span>資料庫 / LocalStorage / IndexedDB 用途</span><span>${esc(sec.storage_architecture.database)}；LocalStorage 僅作介面偏好及本機自動備份快照；IndexedDB 未使用</span></div>
+        <div class="kv-row"><span>資料庫 / LocalStorage / IndexedDB 用途</span><span>${esc(sec.storage_architecture.database)}。瀏覽器儲存 ${esc(sec.storage_architecture.localStorage)}</span></div>
         <div class="alert-item ${sec.render_ephemeral_filesystem ? 'warn' : ''}" style="margin-top:6px;">
           <strong>Render 重啟／重新部署說明：</strong>${esc(sec.storage_architecture.render_restart_impact)}
         </div>
@@ -216,6 +336,7 @@ async function loadSecurityStatus() {
 }
 
 async function saveLocalAutosaveSnapshot() {
+  if(state.health?.private_auth_enabled || state.auth?.authenticated) return;
   try {
     const snap = await api('/api/export/json');
     localStorage.setItem(LOCAL_AUTOSAVE_KEY, JSON.stringify({
@@ -229,6 +350,7 @@ async function saveLocalAutosaveSnapshot() {
 }
 
 async function checkLocalAutosaveRecovery() {
+  if(state.health?.private_auth_enabled || state.auth?.authenticated) return;
   try {
     const raw = localStorage.getItem(LOCAL_AUTOSAVE_KEY);
     if (!raw) return;
@@ -261,8 +383,8 @@ async function checkLocalAutosaveRecovery() {
   }
 }
 
-async function loadAccounts() {
-  const data = await api('/api/accounts');
+async function loadAccounts(startup = null) {
+  const data = startup?.accounts ?? await api('/api/accounts');
   const sel = document.getElementById('selAccount');
   sel.innerHTML = data.accounts.map((a) =>
     `<option value="${esc(a.id)}">[${esc(a.mode)}] ${esc(a.name)} (${esc(a.base_currency)})</option>`
@@ -275,16 +397,20 @@ async function loadAccounts() {
 
 async function refreshAllViews() {
   await refreshDashboard();
-  await refreshCalendarAndReview();
-  await refreshImportBatches();
+  // switchTab refreshes these panels on entry.
+  if(document.getElementById('tab-calendar')?.classList.contains('active')) await refreshCalendarAndReview();
+  if(document.getElementById('tab-importexport')?.classList.contains('active')) await refreshImportBatches();
 }
 
-async function refreshDashboard() {
+async function refreshDashboard(startup = null) {
+  const seq=++dashboardSeq; const account=state.accountId;
   const qs = new URLSearchParams({ account_id: state.accountId, period: state.period });
   if (state.poolId) qs.set('pool_id', state.poolId);
   if (state.basisMode) qs.set('basis_mode', state.basisMode);
 
-  const d = await api(`/api/dashboard?${qs.toString()}`);
+  const preloaded = startup?.initial === account && state.period === 'ALL' && !state.poolId && !state.basisMode;
+  const d = preloaded ? startup.dashboard : await api(`/api/dashboard?${qs.toString()}`);
+  if(account!==state.accountId || seq!==dashboardSeq || (state.dashboard?.ledger_version || 0)>d.ledger_version)return;
   state.dashboard = d;
 
   // Populate pool dropdowns
@@ -356,6 +482,9 @@ async function refreshDashboard() {
 
   renderPositions();
   renderPoolsPanel(d.pools);
+  const positions=document.getElementById('positionsContainer');
+  positions.dataset.source=preloaded ? (startup.stream ? 'sse' : 'startup') : 'api';
+  positions.dataset.version=String(d.ledger_version);
 }
 
 function showKpiFormulaModal(key) {
@@ -499,18 +628,24 @@ function openNewTradeModal(prefill = null) {
     </form>
   `);
 
+  const openIdemKey = makeIdempotencyKey('open');
   document.getElementById('frmOpenTrade').addEventListener('submit', async (e) => {
     e.preventDefault();
     const fd = new FormData(e.target);
     try {
+      if(prefill && (fd.get('symbol')!==sym || fd.get('expiry')!==defaultExp || fd.get('structure')!==defaultStruct))
+        return showToast('組合已變更，請返回計算機重新核對。',true);
       const legsToSend = prefill && prefill.legs && fd.get('structure') === defaultStruct ? prefill.legs : [];
       const res = await api('/api/trades', {
         method: 'POST',
+        headers: { 'X-Idempotency-Key': openIdemKey },
         body: {
           account_id: state.accountId,
+          idempotency_key: openIdemKey,
           pool_id: fd.get('pool_id') || null,
           symbol: fd.get('symbol'),
           legs: legsToSend,
+          expiry:fd.get('expiry'),
           structure: fd.get('structure'),
           net_type: fd.get('net_type'),
           price: fd.get('price'),
@@ -520,6 +655,7 @@ function openNewTradeModal(prefill = null) {
           notes: { entry_reason: fd.get('entry_reason') || '' },
         },
       });
+      if (res.ledger_version) noteLocalCommitVersion(res.ledger_version);
       closeModal();
       showToast(`已入帳 ${res.trade_id}｜開倉淨現金流 ${fmtUsd(res.net_cashflow, true)}`);
       await refreshAllViews();
@@ -564,7 +700,12 @@ function openCloseModal(tradeId) {
     };
   };
 
+  let reviewed=null;
+  const invalidate=()=>{reviewed=null;document.getElementById('btnConfirmClose').disabled=true;};
+  document.getElementById('frmCloseTrade').addEventListener('input',invalidate);
   document.getElementById('btnPreviewClose').addEventListener('click', async () => {
+    invalidate();
+    const submitted=JSON.stringify(readForm());
     const box = document.getElementById('closePreviewBox');
     try {
       const p = await api(`/api/trades/${tradeId}/close-preview`, { method: 'POST', body: readForm() });
@@ -598,15 +739,29 @@ function openCloseModal(tradeId) {
           ${closeLegsHtml}
         </div>
       `;
+      if(JSON.stringify(readForm())!==submitted)return;
+      reviewed=submitted;
       document.getElementById('btnConfirmClose').disabled = Boolean(p.over_close_warning);
     } catch (err) {
       box.innerHTML = `<div class="alert-item danger">${esc(err.message)}</div>`;
     }
   });
 
+  const closeIdemKey = makeIdempotencyKey('close');
   document.getElementById('btnConfirmClose').addEventListener('click', async () => {
+    if(reviewed!==JSON.stringify(readForm()))return invalidate();
+    invalidate();
     try {
-      const res = await api(`/api/trades/${tradeId}/close`, { method: 'POST', body: readForm() });
+      const res = await api(`/api/trades/${tradeId}/close`, {
+        method: 'POST',
+        headers: { 'X-Idempotency-Key': closeIdemKey },
+        body: {
+          ...readForm(),
+          idempotency_key: closeIdemKey,
+          expected_remaining_qty: tr.remaining_sets,
+        },
+      });
+      if (res.ledger_version) noteLocalCommitVersion(res.ledger_version);
       closeModal();
       showToast(`已確認平倉！今次淨盈虧 ${fmtUsd(res.this_close_net_pnl, true)}，尚餘 ${res.remaining_sets_after} 組`);
       await refreshAllViews();
@@ -950,14 +1105,20 @@ function bindCapitalForms() {
 
 /* ---------- Strategies Coverage S01-S14 & Rule Cards L1-L8 ---------- */
 
-async function loadStrategiesAndRules() {
-  const data = await api('/api/strategies/coverage');
+async function loadStrategiesAndRules(startup = null) {
+  const data = startup?.coverage ?? await api('/api/strategies/coverage');
   state.strategies = data.strategies;
   state.ruleCards = data.rule_cards;
 
   if (!window._ocInited) {
     window._ocInited = true;
-    initOrderCheck(state.strategies, (prefill) => openNewTradeModal(prefill), state.health, () => state.accountId);
+    initOrderCheck(
+      state.strategies,
+      (prefill) => openNewTradeModal(prefill),
+      state.health,
+      () => state.accountId,
+      () => (state.auth?.user?.id || localStorage.getItem('wb_workspace_id') || 'anon'),
+    );
   }
 
   document.getElementById('strategyCoverageList').innerHTML = data.strategies.map((s) => `
@@ -1248,4 +1409,8 @@ async function refreshImportBatches() {
   });
 }
 
-bootstrap();
+bootstrap().catch(err=>{
+  if(err.name==='AbortError')return;
+  document.getElementById('v24SyncBadge').textContent='未同步 · 無法載入帳本，請重試';
+  document.querySelectorAll('[data-write-action="true"]').forEach(el=>{el.disabled=true;});
+});

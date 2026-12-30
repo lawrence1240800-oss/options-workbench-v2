@@ -1,7 +1,34 @@
+let sessionGeneration=0;
+export function invalidateRequests(){ sessionGeneration++; }
+let currentCsrfToken = null;
+
+export function setCsrfToken(token) {
+  currentCsrfToken = token || null;
+}
+
+export function getCsrfToken() {
+  return currentCsrfToken;
+}
+
+export function makeIdempotencyKey(prefix = 'wb') {
+  const rnd = (typeof crypto !== 'undefined' && crypto.randomUUID)
+    ? crypto.randomUUID().replace(/-/g, '')
+    : `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 12)}`;
+  return `${prefix}_${rnd}`;
+}
+
 export async function api(path, options = {}) {
+  const generation=sessionGeneration;
+  const method = (options.method || 'GET').toUpperCase();
+  const headers = { 'Content-Type': 'application/json', ...(options.headers || {}) };
+  if (currentCsrfToken && method!=='GET' && !navigator.onLine)throw new Error('離線，暫停寫入');
+  if (currentCsrfToken && ['POST', 'PUT', 'DELETE', 'PATCH'].includes(method) && !headers['X-CSRF-Token']) {
+    headers['X-CSRF-Token'] = currentCsrfToken;
+  }
   const opts = {
-    headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
+    credentials: 'same-origin',
     ...options,
+    headers,
   };
   if (opts.body && typeof opts.body !== 'string') {
     opts.body = JSON.stringify(opts.body);
@@ -9,9 +36,13 @@ export async function api(path, options = {}) {
   const res = await fetch(path, opts);
   const ct = res.headers.get('content-type') || '';
   const data = ct.includes('application/json') ? await res.json() : await res.text();
+  if (generation!==sessionGeneration) throw new DOMException('戶口已切換','AbortError');
   if (!res.ok) {
     const msg = (data && data.detail) ? data.detail : (typeof data === 'string' ? data : `HTTP ${res.status}`);
-    throw new Error(msg);
+    const err = new Error(msg);
+    err.status = res.status;
+    err.data = data;
+    throw err;
   }
   return data;
 }
@@ -44,6 +75,7 @@ export function pnlClass(val) {
 let toastTimer = null;
 export function showToast(msg, isError = false) {
   const el = document.getElementById('toast');
+  if (!el) return;
   el.textContent = msg;
   el.style.borderColor = isError ? 'var(--danger)' : 'var(--accent)';
   el.classList.remove('hidden');

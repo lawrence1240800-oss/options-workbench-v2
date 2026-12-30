@@ -205,12 +205,14 @@ def preview_csv_import(
             )
             continue
 
-        # 2. Exact deduplication by (broker, account_id, broker_execution_id)
+        # 2. Unified deduplication: reliable broker execution ID vs LOCAL_.../missing ID content fingerprint
+        from .sync_dedup import find_duplicate_or_similar_execution, is_reliable_broker_exec_id
+
         ex_id = norm["execution_id"]
-        if ex_id:
+        if is_reliable_broker_exec_id(ex_id):
             dup_db = conn.execute(
-                "SELECT id FROM executions WHERE broker = ? AND account_id = ? AND broker_execution_id = ? AND is_void = 0",
-                (norm["broker"], account_id, ex_id),
+                "SELECT id FROM executions WHERE account_id = ? AND broker_execution_id = ? AND is_void = 0",
+                (account_id, ex_id),
             ).fetchone()
             if dup_db or ex_id in seen_exec_ids_in_file:
                 counts["DUPLICATE"] += 1
@@ -218,28 +220,48 @@ def preview_csv_import(
                     {
                         "row_num": idx,
                         "status": "DUPLICATE",
-                        "reason": f"相同券商＋戶口＋成交 ID ({ex_id}) 已存在，將自動略過不重複入帳。",
+                        "reason": f"相同戶口＋可靠成交 ID ({ex_id}) 已存在，將自動略過不重複入帳。",
                         "normalized": norm,
                     }
                 )
                 continue
             seen_exec_ids_in_file.add(ex_id)
         else:
-            # No execution_id: ONLY flag SUSPECT_DUPLICATE, NEVER swallow same-price same-time fills!
-            suspect = conn.execute(
-                """
-                SELECT id FROM executions
-                WHERE account_id = ? AND symbol = ? AND executed_at_utc = ? AND price = ? AND qty = ? AND is_void = 0
-                """,
-                (account_id, norm["symbol"], dt_utc, str(d(norm["price"]).quantize(Decimal("0.0001"))), str(qty_d)),
-            ).fetchone()
-            if suspect:
+            # Missing or LOCAL_... synthetic ID: check canonical UTC + legs + economics fingerprint (default DO NOT add!)
+            parsed_legs = []
+            if norm.get("structure"):
+                try:
+                    parsed_legs = parse_structure_code(
+                        norm["structure"],
+                        symbol=norm["symbol"],
+                        expiry=norm.get("expiry"),
+                        multiplier=norm.get("multiplier") or "100",
+                    )
+                except Exception:
+                    parsed_legs = []
+            dup = find_duplicate_or_similar_execution(
+                conn,
+                account_id=account_id,
+                broker=norm["broker"],
+                broker_execution_id=ex_id,
+                symbol=norm["symbol"],
+                action=norm["action"],
+                net_type=norm["net_type"],
+                price=norm["price"],
+                sets=norm["sets"],
+                multiplier=norm["multiplier"],
+                total_fees=norm["total_fees_usd"],
+                executed_at=norm["time_iso"],
+                legs=parsed_legs,
+            )
+            if dup["classification"] in ("EXACT_DUPLICATE", "SUSPECT_DUPLICATE"):
                 counts["SUSPECT_DUPLICATE"] += 1
                 rows_out.append(
                     {
                         "row_num": idx,
                         "status": "SUSPECT_DUPLICATE",
-                        "reason": "無成交 ID 且發現同時間同價同量紀錄（僅提示疑似重複，確認後仍會保留不吞單）。",
+                        "reason": dup["reason"],
+                        "existing_summary": dup.get("existing_summary"),
                         "normalized": norm,
                     }
                 )
@@ -293,7 +315,7 @@ def commit_csv_import(
     format_type: str = "GENERIC_CSV",
     filename: str = "upload.csv",
     column_mapping: Optional[Dict[str, str]] = None,
-    allow_suspect_duplicates: bool = True,
+    allow_suspect_duplicates: bool = False,
 ) -> Dict[str, Any]:
     """Commit previewed CSV rows inside a tracked import_batch (supports rollback & re-import)."""
     prev = preview_csv_import(conn, csv_text, account_id, format_type, column_mapping)
@@ -404,6 +426,9 @@ def rollback_import_batch(conn: sqlite3.Connection, batch_id: str) -> Dict[str, 
         (batch_id,),
     ).fetchall()
 
+    from .pg_adapter import PgUnit
+    is_pg = isinstance(conn, PgUnit)
+
     # Unwind CLOSE executions first, then OPEN executions
     for ex in execs:
         if ex["action"] == "CLOSE":
@@ -417,32 +442,61 @@ def rollback_import_batch(conn: sqlite3.Connection, batch_id: str) -> Dict[str, 
                         "UPDATE position_lots SET remaining_qty = ?, unallocated_fee = ?, status = 'OPEN' WHERE id = ?",
                         (str(restored_rem), str(restored_fee), lot["id"]),
                     )
-            conn.execute("DELETE FROM lot_matches WHERE close_execution_id = ?", (ex["id"],))
+            if is_pg:
+                conn.execute(
+                    """
+                    UPDATE lot_matches
+                    SET matched_qty = '0', allocated_open_cashflow = '0.00', close_cashflow = '0.00',
+                        allocated_open_fee = '0.00', close_fee = '0.00',
+                        realized_gross_pnl = '0.00', realized_net_pnl = '0.00',
+                        override_audit_json = '{"voided":true,"reason":"import_batch_rollback"}'
+                    WHERE close_execution_id = ?
+                    """,
+                    (ex["id"],),
+                )
+            else:
+                conn.execute("DELETE FROM lot_matches WHERE close_execution_id = ?", (ex["id"],))
 
-    conn.execute("DELETE FROM cash_ledger WHERE import_batch_id = ?", (batch_id,))
-    # Delete lots opened by this batch
     open_exec_ids = [e["id"] for e in execs if e["action"] == "OPEN"]
     trade_ids_touched = list({e["trade_id"] for e in execs if e["trade_id"]})
-    if open_exec_ids:
-        ph = ",".join("?" for _ in open_exec_ids)
-        conn.execute(f"DELETE FROM position_lots WHERE open_execution_id IN ({ph})", open_exec_ids)
-    conn.execute("DELETE FROM executions WHERE import_batch_id = ?", (batch_id,))
+    if is_pg:
+        conn.execute("UPDATE cash_ledger SET is_void = 1 WHERE import_batch_id = ?", (batch_id,))
+        if open_exec_ids:
+            ph = ",".join("?" for _ in open_exec_ids)
+            conn.execute(f"UPDATE position_lots SET status = 'VOID', remaining_qty = '0' WHERE open_execution_id IN ({ph})", open_exec_ids)
+        conn.execute("UPDATE executions SET is_void = 1 WHERE import_batch_id = ?", (batch_id,))
+        for tid in trade_ids_touched:
+            cnt = conn.execute("SELECT COUNT(*) AS c FROM executions WHERE trade_id = ? AND is_void = 0", (tid,)).fetchone()["c"]
+            if cnt == 0:
+                conn.execute("UPDATE trades SET status = 'VOID' WHERE id = ?", (tid,))
+            else:
+                rem = sum(
+                    (d(r["remaining_qty"]) for r in conn.execute("SELECT remaining_qty FROM position_lots WHERE trade_id = ? AND status = 'OPEN'", (tid,)).fetchall()),
+                    ZERO,
+                )
+                conn.execute("UPDATE trades SET status = ? WHERE id = ?", ("OPEN" if rem > ZERO else "CLOSED", tid))
+    else:
+        conn.execute("DELETE FROM cash_ledger WHERE import_batch_id = ?", (batch_id,))
+        if open_exec_ids:
+            ph = ",".join("?" for _ in open_exec_ids)
+            conn.execute(f"DELETE FROM position_lots WHERE open_execution_id IN ({ph})", open_exec_ids)
+        conn.execute("DELETE FROM executions WHERE import_batch_id = ?", (batch_id,))
 
-    # Clean up trades that no longer have any executions
-    for tid in trade_ids_touched:
-        cnt = conn.execute("SELECT COUNT(*) AS c FROM executions WHERE trade_id = ?", (tid,)).fetchone()["c"]
-        if cnt == 0:
-            conn.execute("DELETE FROM trades WHERE id = ?", (tid,))
-        else:
-            rem = sum(
-                (d(r["remaining_qty"]) for r in conn.execute("SELECT remaining_qty FROM position_lots WHERE trade_id = ? AND status = 'OPEN'", (tid,)).fetchall()),
-                ZERO,
-            )
-            conn.execute("UPDATE trades SET status = ? WHERE id = ?", ("OPEN" if rem > ZERO else "CLOSED", tid))
+        # Clean up trades that no longer have any executions
+        for tid in trade_ids_touched:
+            cnt = conn.execute("SELECT COUNT(*) AS c FROM executions WHERE trade_id = ?", (tid,)).fetchone()["c"]
+            if cnt == 0:
+                conn.execute("DELETE FROM trades WHERE id = ?", (tid,))
+            else:
+                rem = sum(
+                    (d(r["remaining_qty"]) for r in conn.execute("SELECT remaining_qty FROM position_lots WHERE trade_id = ? AND status = 'OPEN'", (tid,)).fetchall()),
+                    ZERO,
+                )
+                conn.execute("UPDATE trades SET status = ? WHERE id = ?", ("OPEN" if rem > ZERO else "CLOSED", tid))
 
     conn.execute("UPDATE import_batches SET status = 'ROLLED_BACK' WHERE id = ?", (batch_id,))
     conn.commit()
-    return {"batch_id": batch_id, "status": "ROLLED_BACK", "removed_executions": len(execs)}
+    return {"batch_id": batch_id, "account_id": batch["account_id"], "status": "ROLLED_BACK", "removed_executions": len(execs)}
 
 
 def export_executions_csv(conn: sqlite3.Connection, account_id: Optional[str] = None) -> str:

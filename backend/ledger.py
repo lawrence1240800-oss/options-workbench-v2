@@ -178,15 +178,15 @@ def record_cash_entry(
     return dict(conn.execute("SELECT * FROM cash_ledger WHERE id = ?", (cid,)).fetchone())
 
 
-def compute_book_cash(conn: sqlite3.Connection, account_id: str) -> Dict[str, Any]:
+def compute_book_cash(conn: sqlite3.Connection, account_id: str, *, snapshot=None) -> Dict[str, Any]:
     """Compute Book Cash strictly separated by currency (no merging without FX rate),
     separating settled vs unsettled cash and separating deposits/interest/dividends from trading cashflows.
     """
-    acc = conn.execute("SELECT * FROM accounts WHERE id = ?", (account_id,)).fetchone()
+    acc = snapshot["acc"] if snapshot is not None else conn.execute("SELECT * FROM accounts WHERE id = ?", (account_id,)).fetchone()
     if not acc:
         raise ValueError(f"Account not found: {account_id}")
     base_ccy = acc["base_currency"]
-    rows = conn.execute(
+    rows = snapshot["cash"] if snapshot is not None else conn.execute(
         "SELECT * FROM cash_ledger WHERE account_id = ? AND is_void = 0",
         (account_id,),
     ).fetchall()
@@ -284,28 +284,28 @@ def _contract_key(symbol: str, expiry: Optional[str], structure: str, legs: List
     return f"{symbol.upper()}|{expiry or 'MULTI'}|{leg_sig}"
 
 
-def get_pledged_short_call_shares(conn: sqlite3.Connection, account_id: str, symbol: str) -> Decimal:
+def get_pledged_short_call_shares(conn: sqlite3.Connection, account_id: str, symbol: str, *, _inputs=None) -> Decimal:
     """Calculate total equity shares already pledged to open uncovered Short Call legs in the same account & symbol.
     Standard Bear Call Spreads (paired with protective Long Call in the same trade) pledge 0 stock shares.
     """
     sym = (symbol or "").upper().strip()
     if not account_id or not sym:
         return ZERO
-    rows = conn.execute(
+    rows = _inputs["pledges"] if _inputs is not None else conn.execute(
         "SELECT id FROM trades WHERE account_id = ? AND UPPER(symbol) = ? AND status IN ('OPEN', 'PARTIAL')",
         (account_id, sym),
     ).fetchall()
     total_pledged = ZERO
     for row in rows:
         tid = row["id"]
-        rem_row = conn.execute(
+        rem_row = row if _inputs is not None else conn.execute(
             "SELECT COALESCE(SUM(CAST(remaining_qty AS REAL)), 0) AS q FROM position_lots WHERE trade_id = ? AND status = 'OPEN'",
             (tid,),
         ).fetchone()
         rem_qty = d(rem_row["q"], ZERO) if rem_row else ZERO
         if rem_qty <= ZERO:
             continue
-        legs = conn.execute("SELECT * FROM contract_legs WHERE trade_id = ?", (tid,)).fetchall()
+        legs = (row["legs"] or []) if _inputs is not None else conn.execute("SELECT * FROM contract_legs WHERE trade_id = ?", (tid,)).fetchall()
         short_c = sum(
             (d(l["ratio"], ZERO) * d(l["multiplier"], Decimal("100")) * rem_qty)
             for l in legs
@@ -357,11 +357,12 @@ def open_trade(
     settled: bool = True,
     verified_cash: Optional[Decimal] = None,
     verified_stock_shares: Optional[Decimal] = None,
+    _inputs=None,
 ) -> Dict[str, Any]:
     """Open a new trade (option single/multi-leg or stock) via an execution event.
     Reconstructs lots and cash ledger atomically using Decimal exact arithmetic.
     """
-    acc = conn.execute("SELECT * FROM accounts WHERE id = ?", (account_id,)).fetchone()
+    acc = _inputs["account"] if _inputs is not None else conn.execute("SELECT * FROM accounts WHERE id = ?", (account_id,)).fetchone()
     if not acc:
         raise ValueError(f"Account not found: {account_id}")
 
@@ -403,7 +404,7 @@ def open_trade(
         cash_fee_entry = -fees_d
 
     # Recognize strategy independently (including already-pledged shares in same account + symbol)
-    already_pledged = get_pledged_short_call_shares(conn, account_id, sym)
+    already_pledged = get_pledged_short_call_shares(conn, account_id, sym, _inputs=_inputs)
     recognized = recognize_strategy(
         legs,
         verified_cash=verified_cash,
@@ -435,7 +436,7 @@ def open_trade(
 
     # Check existing trade_id (e.g., adding execution to existing trade) vs new trade
     tid = trade_id or _uid("TRD")
-    existing_trade = conn.execute("SELECT * FROM trades WHERE id = ?", (tid,)).fetchone()
+    existing_trade = None if _inputs is not None and trade_id is None else conn.execute("SELECT * FROM trades WHERE id = ?", (tid,)).fetchone()
     if not existing_trade:
         rtid = root_trade_id or tid
         conn.execute(
@@ -506,6 +507,11 @@ def open_trade(
                     leg.get("contract_spec_note", ""),
                 ),
             )
+    elif existing_trade["status"] == "VOID":
+        conn.execute(
+            "UPDATE trades SET status = 'OPEN', closed_at_utc = NULL, opened_at_utc = ?, first_open_month = ?, source = ? WHERE id = ?",
+            (exec_utc, first_open_month, source, tid),
+        )
 
     # Insert execution
     eid = _uid("EXE")
@@ -675,11 +681,12 @@ def preview_close_trade(
     close_fees: Decimal = ZERO,
     match_method: str = "FIFO",
     specific_lot_id: Optional[str] = None,
+    _inputs=None,
 ) -> Dict[str, Any]:
     """Preview partial or full close WITHOUT mutating the database.
     Returns: this-close gross/net P&L, reserve released, remaining sets, cumulative realized P&L across chain.
     """
-    trade = conn.execute("SELECT * FROM trades WHERE id = ?", (trade_id,)).fetchone()
+    trade = _inputs["trade"] if _inputs is not None else conn.execute("SELECT * FROM trades WHERE id = ?", (trade_id,)).fetchone()
     if not trade:
         raise ValueError(f"Trade not found: {trade_id}")
 
@@ -689,7 +696,7 @@ def preview_close_trade(
     price_d = d(close_price)
     fees_d = q2(close_fees)
 
-    lots = conn.execute(
+    lots = _inputs["lots"] if _inputs is not None else conn.execute(
         """
         SELECT * FROM position_lots
         WHERE trade_id = ? AND status = 'OPEN' AND CAST(remaining_qty AS REAL) > 0
@@ -779,20 +786,20 @@ def preview_close_trade(
 
     # Prior realized P&L across this trade and entire Roll/Wheel chain
     prior_trade_realized = sum(
-        (d(r["realized_net_pnl"]) for r in conn.execute("SELECT realized_net_pnl FROM lot_matches WHERE trade_id = ?", (trade_id,)).fetchall()),
+        (d(r["realized_net_pnl"]) for r in (_inputs["prior"] if _inputs is not None else conn.execute("SELECT realized_net_pnl FROM lot_matches WHERE trade_id = ?", (trade_id,)).fetchall())),
         ZERO,
     )
     prior_chain_realized = sum(
         (
             d(r["realized_net_pnl"])
-            for r in conn.execute(
+            for r in (_inputs["chain"] if _inputs is not None else conn.execute(
                 """
                 SELECT lm.realized_net_pnl FROM lot_matches lm
                 JOIN trades t ON t.id = lm.trade_id
                 WHERE t.root_trade_id = ?
                 """,
                 (trade["root_trade_id"],),
-            ).fetchall()
+            ).fetchall())
         ),
         ZERO,
     )
@@ -800,7 +807,7 @@ def preview_close_trade(
     # Calculate reserve released via capital reserve helper
     from .capital import calculate_trade_reserve
 
-    legs = [dict(r) for r in conn.execute("SELECT * FROM contract_legs WHERE trade_id = ? ORDER BY leg_index", (trade_id,)).fetchall()]
+    legs = [dict(r) for r in (_inputs["legs"] if _inputs is not None else conn.execute("SELECT * FROM contract_legs WHERE trade_id = ? ORDER BY leg_index", (trade_id,)).fetchall())]
     open_reserve_before = calculate_trade_reserve(trade, legs, total_open_remaining, lots)["reserve_amount"]
     rem_after = total_open_remaining - actual_match_target
     open_reserve_after = calculate_trade_reserve(trade, legs, rem_after, lots)["reserve_amount"] if rem_after > ZERO else ZERO
@@ -881,6 +888,7 @@ def close_trade(
     override_reason: str = "",
     settled: bool = True,
     is_pending_allocation: bool = False,
+    _inputs=None,
 ) -> Dict[str, Any]:
     """Execute confirmed partial or full close, writing execution, lot_matches, cash_ledger, and updating lots/trade."""
     fees_d = q2(total_fees) if total_fees is not None else q2(d(commission) + d(exchange_fee) + d(tax))
@@ -893,18 +901,19 @@ def close_trade(
         close_fees=fees_d,
         match_method=match_method,
         specific_lot_id=specific_lot_id,
+        _inputs=_inputs,
     )
     if preview["over_close_warning"]:
         raise ValueError(preview["over_close_warning"])
 
-    trade = conn.execute("SELECT * FROM trades WHERE id = ?", (trade_id,)).fetchone()
+    trade = _inputs["trade"] if _inputs is not None else conn.execute("SELECT * FROM trades WHERE id = ?", (trade_id,)).fetchone()
     exec_dt = parse_iso_to_utc(executed_at) if executed_at else now_utc()
     exec_utc = format_utc(exec_dt)
     td_ny = ny_trade_date(exec_utc)
     sd_ny = td_ny
     created_at = format_utc(now_utc())
 
-    lots_first = conn.execute("SELECT * FROM position_lots WHERE id = ?", (preview["matches"][0]["open_lot_id"],)).fetchone()
+    lots_first = _inputs["lot_index"][preview["matches"][0]["open_lot_id"]] if _inputs is not None else conn.execute("SELECT * FROM position_lots WHERE id = ?", (preview["matches"][0]["open_lot_id"],)).fetchone()
     mult_d = d(lots_first["multiplier"])
     nt = preview["close_net_type"]
     gross_cf = d(preview["close_cashflow"])
@@ -954,7 +963,7 @@ def close_trade(
     )
 
     for m in preview["matches"]:
-        lot = conn.execute("SELECT * FROM position_lots WHERE id = ?", (m["open_lot_id"],)).fetchone()
+        lot = _inputs["lot_index"][m["open_lot_id"]] if _inputs is not None else conn.execute("SELECT * FROM position_lots WHERE id = ?", (m["open_lot_id"],)).fetchone()
         new_rem = d(m["lot_remaining_after"])
         new_unalloc_fee = q2(d(lot["unallocated_fee"]) - d(m["allocated_open_fee"]))
         new_status = "CLOSED" if new_rem == ZERO else "OPEN"
@@ -963,16 +972,18 @@ def close_trade(
             (str(new_rem), str(max(ZERO, new_unalloc_fee)), new_status, lot["id"]),
         )
         # Also update open execution remaining/matched fields
-        open_exec = conn.execute("SELECT matched_qty, remaining_qty, unallocated_fee FROM executions WHERE id = ?", (lot["open_execution_id"],)).fetchone()
+        open_exec = _inputs["open_index"][lot["open_execution_id"]] if _inputs is not None else conn.execute("SELECT matched_qty, remaining_qty, unallocated_fee FROM executions WHERE id = ?", (lot["open_execution_id"],)).fetchone()
         if open_exec:
+            updated = dict(
+                matched_qty=str(d(open_exec["matched_qty"]) + d(m["matched_qty"])),
+                remaining_qty=str(max(ZERO, d(open_exec["remaining_qty"]) - d(m["matched_qty"]))),
+                unallocated_fee=str(max(ZERO, q2(d(open_exec["unallocated_fee"]) - d(m["allocated_open_fee"])))))
+            if _inputs is not None:
+                # Carry balances forward if another lot in this same batch uses that execution.
+                _inputs["open_index"][lot["open_execution_id"]] = updated
             conn.execute(
                 "UPDATE executions SET matched_qty = ?, remaining_qty = ?, unallocated_fee = ? WHERE id = ?",
-                (
-                    str(d(open_exec["matched_qty"]) + d(m["matched_qty"])),
-                    str(max(ZERO, d(open_exec["remaining_qty"]) - d(m["matched_qty"]))),
-                    str(max(ZERO, q2(d(open_exec["unallocated_fee"]) - d(m["allocated_open_fee"])))),
-                    lot["open_execution_id"],
-                ),
+                (updated["matched_qty"], updated["remaining_qty"], updated["unallocated_fee"], lot["open_execution_id"]),
             )
         conn.execute(
             """
@@ -1841,7 +1852,7 @@ def upsert_quote(
 def compute_unrealized_summary(
     conn: sqlite3.Connection,
     account_id: str,
-    pool_id: Optional[str] = None,
+    pool_id: Optional[str] = None, *, snapshot=None,
 ) -> Dict[str, Any]:
     """Compute unrealized P&L strictly from open lots & fresh quotes.
     Formula: remaining_open_signed_cashflow + hypothetical_close_signed_cashflow - unallocated_open_fee.
@@ -1852,7 +1863,15 @@ def compute_unrealized_summary(
     if pool_id:
         sql += " AND pool_id = ?"
         params.append(pool_id)
-    lots = conn.execute(sql, params).fetchall()
+    from .pg_adapter import PgUnit
+    if isinstance(conn,PgUnit):
+        sql = """SELECT l.*,q.mark_price,q.is_stale,q.quoted_at_utc,q.price_basis,q.source
+          FROM (""" + sql + """) l LEFT JOIN quotes q
+            ON (l.owner_user_id,l.contract_key)=(q.owner_user_id,q.contract_key) ORDER BY l.rowid"""
+    if snapshot is not None:
+        lots = [l for l in snapshot["marked"] if not pool_id or l["pool_id"]==pool_id]
+    else:
+        lots = conn.execute(sql, params).fetchall()
 
     known_subtotal = ZERO
     missing_quote_count = 0
@@ -1860,7 +1879,8 @@ def compute_unrealized_summary(
     items: List[Dict[str, Any]] = []
 
     for lot in lots:
-        qrow = conn.execute("SELECT * FROM quotes WHERE contract_key = ?", (lot["contract_key"],)).fetchone()
+        qrow = lot if isinstance(conn,PgUnit) else conn.execute(
+            "SELECT * FROM quotes WHERE contract_key = ?", (lot["contract_key"],)).fetchone()
         rem_qty = d(lot["remaining_qty"])
         open_qty = d(lot["open_qty"])
         mult = d(lot["multiplier"])
@@ -2074,7 +2094,21 @@ def reverse_execution(conn: sqlite3.Connection, execution_id: str, reason: str =
                     "UPDATE position_lots SET remaining_qty = ?, unallocated_fee = ?, status = 'OPEN' WHERE id = ?",
                     (str(restored_rem), str(restored_fee), lot["id"]),
                 )
-        conn.execute("DELETE FROM lot_matches WHERE close_execution_id = ?", (execution_id,))
+        from .pg_adapter import PgUnit
+        if isinstance(conn, PgUnit):
+            conn.execute(
+                """
+                UPDATE lot_matches
+                SET matched_qty = '0', allocated_open_cashflow = '0.00', close_cashflow = '0.00',
+                    allocated_open_fee = '0.00', close_fee = '0.00',
+                    realized_gross_pnl = '0.00', realized_net_pnl = '0.00',
+                    override_audit_json = '{"voided":true,"reason":"execution_reversed"}'
+                WHERE close_execution_id = ?
+                """,
+                (execution_id,),
+            )
+        else:
+            conn.execute("DELETE FROM lot_matches WHERE close_execution_id = ?", (execution_id,))
         # Re-evaluate trade status
         rem_sum = sum(
             (d(r["remaining_qty"]) for r in conn.execute("SELECT remaining_qty FROM position_lots WHERE trade_id = ? AND status = 'OPEN'", (ex["trade_id"],)).fetchall()),

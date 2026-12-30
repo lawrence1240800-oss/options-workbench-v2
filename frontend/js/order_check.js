@@ -1,5 +1,5 @@
-import { api, esc, fmtUsd, openModal, pnlClass, showToast } from './api.js?v=2.3.4';
-import { renderPayoffChart } from './charts.js?v=2.3.4';
+import { api, esc, fmtUsd, openModal, pnlClass, showToast } from './api.js?v=2.4.0';
+import { renderPayoffChart } from './charts.js?v=2.4.0';
 
 let defaultExpiryNy = '2027-01-15';
 let defaultFarExpiryNy = '2028-01-21';
@@ -23,7 +23,39 @@ let ocrImageSig = '';
 let ocrMaskApplied = false;
 let ocrResultSuspended = false;
 let ocrSuspendedReason = '';
+let ocrPrevDraftSnapshot = null;
+let ocrLockedRecords = new Map();
+let clearOcrImage=null;
 let cancelOcrImportFn = null;
+let ocDraftVersion = 0;
+let ocActiveDraft = null;
+let ocPartialRestoreBlocked = false;
+let ocPartialRestoreReason = '';
+let ocLifecycleBound = false;
+const ocBoundTargets = new WeakSet();
+
+const SIM_HTML_DEFAULTS = {
+  ocIntent: 'S04',
+  ocMode: 'NEW_TRADE',
+  ocSymbol: 'XSP',
+  ocNetType: 'CREDIT',
+  ocPrice: '2.00',
+  ocSets: '1',
+  ocMult: '100',
+  ocFees: '0',
+};
+const SIM_INTEGRITY_WATCH_IDS = ['ocIntent', 'ocMode', 'ocSymbol', 'ocNetType', 'ocPrice', 'ocSets', 'ocMult', 'ocFees'];
+
+const SIM_VALUE_FIELD_IDS = [
+  'ocTemplateSelect', 'ocIntent', 'ocMode', 'ocSymbol', 'ocNetType', 'ocPrice', 'ocSets', 'ocMult', 'ocFees',
+  'ocCustomTpPct', 'ocTargetNetDollars', 'ocDebitMode', 'ocCollarCloseMode',
+  'ocCollarCallEntryCredit', 'ocCollarPutEntryDebit', 'ocCollarPutClosePrice', 'ocCollarCallClosePrice',
+  'ocTick', 'ocTickCustom', 'ocCurrentClosePrice', 'ocPriceSource',
+  'ocVerifiedCash', 'ocVerifiedShares', 'ocReserveFloor', 'ocSettlementSession', 'ocSpotRef',
+  'gkSpot', 'gkStrike', 'gkDte', 'gkIv', 'gkRate', 'gkDivNote',
+];
+const SIM_CHECKBOX_FIELD_IDS = ['ocIncludeFees'];
+const SIM_ACTION_BTN_IDS = ['btnAddOcLeg', 'btnRunOrderCheck', 'btnPresetBug01', 'btnPresetMcMeal', 'btnPresetT10', 'btnSendToTrade'];
 
 const FIELD_HELP = {
   intent: {
@@ -149,7 +181,273 @@ const FIELD_HELP = {
 };
 
 let getCurrentAccountIdFn = () => null;
+let getCurrentUserScopeFn = () => 'anon';
 let lastOrderCheckSymbol = 'XSP';
+
+function draftStorageKey(userScope = null, accountId = null) {
+  const u = (userScope !== null ? userScope : (getCurrentUserScopeFn ? getCurrentUserScopeFn() : 'anon')) || 'anon';
+  const a = (accountId !== null ? accountId : (getCurrentAccountIdFn ? getCurrentAccountIdFn() : 'ACC_DEMO')) || 'ACC_DEMO';
+  return `wb_oc_draft_v235:${u}:${a}`;
+}
+
+function computeDraftHash(obj) {
+  const raw = JSON.stringify(obj);
+  let h = 2166136261;
+  for (let i = 0; i < raw.length; i += 1) {
+    h ^= raw.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return `h${(h >>> 0).toString(16)}`;
+}
+
+function persistDraftEnvelope(originKind = 'MANUAL_EDIT') {
+  if (ocPartialRestoreBlocked) return;
+  const userScope = (getCurrentUserScopeFn ? getCurrentUserScopeFn() : 'anon') || 'anon';
+  const accountId = (getCurrentAccountIdFn ? getCurrentAccountIdFn() : 'ACC_DEMO') || 'ACC_DEMO';
+  const snap = captureSimulatorDraftSnapshot();
+  ocDraftVersion += 1;
+  const body = {
+    schema: 1,
+    draftVersion: ocDraftVersion,
+    userScope,
+    accountId,
+    originKind,
+    values: snap.values,
+    checks: snap.checks,
+    activeTpChips: snap.activeTpChips,
+    legIvs: snap.legIvs,
+    legs: snap.legs,
+    lastOrderCheckSymbol: snap.lastOrderCheckSymbol,
+    ocrSuspended: Boolean(ocrResultSuspended),
+    ocrSuspendedReason: ocrSuspendedReason || '',
+    ocrPrevDraftSnapshot: ocrPrevDraftSnapshot ? JSON.parse(JSON.stringify(ocrPrevDraftSnapshot)) : null,
+  };
+  const envelope = { ...body, integrityHash: computeDraftHash(body) };
+  ocActiveDraft = envelope;
+  try {
+    if (typeof sessionStorage !== 'undefined' && sessionStorage) {
+      sessionStorage.setItem(draftStorageKey(userScope, accountId), JSON.stringify(envelope));
+    }
+  } catch (_) {}
+}
+
+function readVerifiedDraftEnvelope() {
+  const userScope = (getCurrentUserScopeFn ? getCurrentUserScopeFn() : 'anon') || 'anon';
+  const accountId = (getCurrentAccountIdFn ? getCurrentAccountIdFn() : 'ACC_DEMO') || 'ACC_DEMO';
+  try {
+    if (typeof sessionStorage === 'undefined' || !sessionStorage) return null;
+    const raw = sessionStorage.getItem(draftStorageKey(userScope, accountId));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || parsed.schema !== 1) return { invalid: true, reason: '草稿版本不符' };
+    if (parsed.userScope !== userScope || parsed.accountId !== accountId) {
+      return { invalid: true, reason: '草稿所屬用戶或戶口不符' };
+    }
+    if (!Array.isArray(parsed.legs) || !parsed.legs.length) {
+      return { invalid: true, reason: '草稿缺少完整期權腿資料' };
+    }
+    for (const l of parsed.legs) {
+      if (!l || !l.asset_class || !l.side || !l.right || l.strike === undefined) {
+        return { invalid: true, reason: '草稿逐腿結構不完整' };
+      }
+    }
+    const { integrityHash, ...body } = parsed;
+    if (!integrityHash || computeDraftHash(body) !== integrityHash) {
+      return { invalid: true, reason: '草稿完整性校驗未通過' };
+    }
+    if (parsed.ocrSuspended) {
+      const prev = parsed.ocrPrevDraftSnapshot;
+      if (!prev || !prev.values || !Array.isArray(prev.legs) || !prev.legs.length) {
+        return { invalid: true, reason: '匯入暫停狀態的原草稿快照不完整' };
+      }
+    }
+    return { invalid: false, envelope: parsed };
+  } catch (_) {
+    return { invalid: true, reason: '草稿資料無法解析' };
+  }
+}
+
+function hasNonDefaultStaticDomValues() {
+  for (const [id, defVal] of Object.entries(SIM_HTML_DEFAULTS)) {
+    const el = document.getElementById(id);
+    if (!el) continue;
+    // In real browsers, compare against the element's initial HTML defaultValue / defaultSelected when present
+    if (el.tagName === 'SELECT' && Array.isArray(el.options) && el.options.length > 0) {
+      const defOpt = el.options.find((o) => o && o.defaultSelected);
+      const expected = defOpt ? defOpt.value : defVal;
+      if (String(el.value) !== String(expected)) return true;
+    } else if (id === 'ocMode' && el.tagName !== 'SELECT' && el.defaultValue === undefined) {
+      // Minimal test mock without select options
+      continue;
+    } else {
+      const expected = (el.defaultValue !== undefined && el.defaultValue !== null && el.defaultValue !== '') ? el.defaultValue : defVal;
+      if (String(el.value) !== String(expected)) return true;
+    }
+  }
+  const ocrRaw = (document.getElementById('ssOcrText')?.value || '').trim();
+  if (ocrRaw !== '') return true;
+  return false;
+}
+
+function domMatchesValues(expectedValues) {
+  if (!expectedValues) return false;
+  for (const id of SIM_INTEGRITY_WATCH_IDS) {
+    const el = document.getElementById(id);
+    if (!el) continue;
+    if (Object.prototype.hasOwnProperty.call(expectedValues, id) && String(el.value) !== String(expectedValues[id])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function resetToFreshDemoDraft(runNow = true) {
+  ocPartialRestoreBlocked = false;
+  ocPartialRestoreReason = '';
+  ocrResultSuspended = false;
+  ocrSuspendedReason = '';
+  ocrPrevDraftSnapshot = null;
+  unlockSimulatorDraftForOcr();
+  legsEditorGen += 1;
+  Object.entries(SIM_HTML_DEFAULTS).forEach(([id, defVal]) => {
+    const el = document.getElementById(id);
+    if (el) el.value = defVal;
+  });
+  const tpl = document.getElementById('ocTemplateSelect');
+  if (tpl) tpl.value = '';
+  const ocrTxt = document.getElementById('ssOcrText');
+  if (ocrTxt) ocrTxt.value = '';
+  document.getElementById('ssVerifyBox')?.classList.add('hidden');
+  clearOrderCheckVerification('', { allowDuringOcrSuspend: true });
+  lastOrderCheckSymbol = 'XSP';
+  syncXspSettlementHint();
+  ocLegs = [
+    { asset_class: 'OPTION', right: 'PUT', side: 'SELL', strike: '100', expiry: defaultExpiryNy, ratio: '1', multiplier: '100' },
+    { asset_class: 'OPTION', right: 'PUT', side: 'BUY', strike: '95', expiry: defaultExpiryNy, ratio: '1', multiplier: '100' },
+  ];
+  renderLegsEditor();
+  persistDraftEnvelope('DEMO_DEFAULT');
+  if (runNow) {
+    runOrderCheck(++ocReqSeq);
+  }
+}
+
+function enterPartialRestoreBlockedState(reason = '草稿未完整還原，請重新核對') {
+  ocPartialRestoreBlocked = true;
+  ocPartialRestoreReason = reason;
+  ocReqSeq += 1;
+  clearTimeout(ocDebounceTimer);
+  if (ocAbortCtrl) {
+    try { ocAbortCtrl.abort(); } catch (_) {}
+    ocAbortCtrl = null;
+  }
+  const sendBtn = document.getElementById('btnSendToTrade');
+  if (sendBtn) sendBtn.disabled = true;
+  const chartWrap = document.getElementById('payoffChartWrap');
+  if (chartWrap) chartWrap.classList.add('hidden');
+  clearPayoffCanvas('草稿未完整還原，請重新核對');
+  const out = document.getElementById('ocResultArea');
+  if (out) {
+    out.innerHTML = `
+      <div class="pos-card" id="ocPartialRestoreCard" data-partial-restore="true" data-blocked="true" style="border-color: var(--danger);">
+        <div class="pos-top">
+          <div><span class="tag tag-danger">已停止計算</span> <strong>⚠️ 草稿未完整還原，請重新核對</strong></div>
+        </div>
+        <p style="margin:8px 0;font-weight:600;">${esc(reason)}</p>
+        <p class="muted-note">系統偵測到頁面還原後靜態欄位與動態期權腿來源不一致或快照不完整；為免混合舊標的／組數與預設期權腿輸出錯誤綠燈與盈虧，已隱藏所有計算結果與圖表並停用全部入帳入口。不會自動用截圖原文覆蓋你的手動修改。</p>
+        <div class="btn-row" style="margin-top:10px;">
+          <button type="button" class="btn btn-primary" id="btnRecheckPartialDraft">重新核對</button>
+          <button type="button" class="btn btn-secondary" id="btnStartFreshDraft">另開新單</button>
+        </div>
+      </div>
+    `;
+    document.getElementById('btnRecheckPartialDraft')?.addEventListener('click', () => {
+      ocPartialRestoreBlocked = false;
+      ocPartialRestoreReason = '';
+      if (sendBtn) sendBtn.disabled = true;
+      persistDraftEnvelope('MANUAL_EDIT');
+      if (out) {
+        out.innerHTML = `<div class="alert-item warn" id="ocManualRecheckPrompt">請逐項核實上方標的、組數、成交價及每一條期權腿的到期日與行使價，確認無誤後按「即時核對與計算」（未自動覆蓋任何欄位）。</div>`;
+      }
+      showToast('已解鎖欄位檢視；請核實所有期權腿後按「即時核對與計算」');
+    });
+    document.getElementById('btnStartFreshDraft')?.addEventListener('click', () => {
+      resetToFreshDemoDraft(true);
+      showToast('已建立全新預設草稿並重新計算');
+    });
+  }
+}
+
+function verifyDomMatchesActiveDraft(trigger = 'check') {
+  if (ocPartialRestoreBlocked) return false;
+  if (ocrResultSuspended) {
+    if (!ocrPrevDraftSnapshot || !Array.isArray(ocrPrevDraftSnapshot.legs) || !ocrPrevDraftSnapshot.legs.length) {
+      enterPartialRestoreBlockedState('匯入暫停狀態無法驗證原草稿完整性，已安全停算');
+      return false;
+    }
+    return true;
+  }
+  if (!ocActiveDraft || !ocActiveDraft.values) return true;
+  if (!domMatchesValues(ocActiveDraft.values)) {
+    enterPartialRestoreBlockedState(`偵測到瀏覽器於頁面還原後靜默改動表單欄位（${trigger}），與目前完整草稿版本不符，已停止計算以防混合舊資料與預設期權腿。`);
+    return false;
+  }
+  return true;
+}
+
+export function clearOrderCheckSessionDraft(reason = '') {
+  ocReqSeq += 1;
+  ocrParseGen += 1;
+  clearTimeout(ocDebounceTimer);
+  if (ocAbortCtrl) {
+    try { ocAbortCtrl.abort(); } catch (_) {}
+    ocAbortCtrl = null;
+  }
+  if (ocrAbortCtrl) {
+    try { ocrAbortCtrl.abort(); } catch (_) {}
+    ocrAbortCtrl = null;
+  }
+  try {
+    if (typeof sessionStorage !== 'undefined' && sessionStorage) {
+      if (reason === '登出' || reason === 'LOGOUT') {
+        const keys = typeof sessionStorage.keys === 'function'
+          ? sessionStorage.keys()
+          : Object.keys(sessionStorage);
+        keys.filter((k) => String(k).startsWith('wb_oc_draft_v235:')).forEach((k) => sessionStorage.removeItem(k));
+      } else {
+        sessionStorage.removeItem(draftStorageKey());
+      }
+    }
+  } catch (_) {}
+  if (typeof document.querySelectorAll==='function' && typeof document.createElement==='function' && document.body?.nodeType===1){
+    lastOcrParsed=null; ocrDraft=null; ocrImageSig='';ocrMaskApplied=false;
+    clearOcrImage?.();
+    resetToFreshDemoDraft(false);
+    for(const id of SIM_VALUE_FIELD_IDS){
+      const el=document.getElementById(id); if(!el||id in SIM_HTML_DEFAULTS)continue;
+      if(el.tagName==='SELECT')el.selectedIndex=0;
+      else el.value=el.defaultValue||'';
+    }
+    document.querySelectorAll('#ssVerifyBox input').forEach(el=>{if(el.type==='checkbox')el.checked=false;else el.value='';});
+    document.getElementById('ocrLegsPreview')?.replaceChildren();
+    const text=document.getElementById('ssOcrText');if(text)text.value='';
+    if(reason==='登出')try{sessionStorage.removeItem(draftStorageKey());}catch(_){}
+  }
+  ocActiveDraft = null;
+  ocPartialRestoreBlocked = false;
+  ocPartialRestoreReason = '';
+  ocrResultSuspended = false;
+  ocrSuspendedReason = '';
+  ocrPrevDraftSnapshot = null;
+  unlockSimulatorDraftForOcr();
+  const sendBtn = document.getElementById('btnSendToTrade');
+  if (sendBtn) sendBtn.disabled = true;
+  const chartWrap = document.getElementById('payoffChartWrap');
+  if (chartWrap) chartWrap.classList.add('hidden');
+  clearPayoffCanvas('狀態已切換');
+  const out = document.getElementById('ocResultArea');
+  if (out) out.innerHTML = '';
+}
 
 function syncXspSettlementHint() {
   const sym = (document.getElementById('ocSymbol')?.value || '').trim().toUpperCase();
@@ -163,6 +461,7 @@ function syncXspSettlementHint() {
 }
 
 export function clearOrderCheckVerification(reason = '', opts = {}) {
+  if (ocrResultSuspended && !opts.allowDuringOcrSuspend) return;
   const clearVer = opts.clearVerification !== false;
   const clearQuotes = opts.clearQuotes !== false;
   const clearAllGreeks = opts.clearAllGreeks !== false;
@@ -206,181 +505,311 @@ export function clearOrderCheckVerification(reason = '', opts = {}) {
   }
 }
 
-export function initOrderCheck(strategies, onSendToTrade, healthInfo = null, getAccountId = null) {
+export function initOrderCheck(strategies, onSendToTrade, healthInfo = null, getAccountId = null, getUserScope = null) {
   cachedStrategies = strategies || [];
   onSendToTradeCallback = onSendToTrade;
   if (typeof getAccountId === 'function') getCurrentAccountIdFn = getAccountId;
+  if (typeof getUserScope === 'function') getCurrentUserScopeFn = getUserScope;
 
   if (healthInfo) {
     if (healthInfo.default_expiry_ny) defaultExpiryNy = healthInfo.default_expiry_ny;
     if (healthInfo.default_far_expiry_ny) defaultFarExpiryNy = healthInfo.default_far_expiry_ny;
     isNyMarketOpen = Boolean(healthInfo.is_ny_market_open);
   }
-  ocLegs = [
-    { asset_class: 'OPTION', right: 'PUT', side: 'SELL', strike: '100', expiry: defaultExpiryNy, ratio: '1', multiplier: '100' },
-    { asset_class: 'OPTION', right: 'PUT', side: 'BUY', strike: '95', expiry: defaultExpiryNy, ratio: '1', multiplier: '100' },
-  ];
+
+  // Immediately hide any stale result & disable record-trade before integrity verification completes!
+  ocReqSeq += 1;
+  clearTimeout(ocDebounceTimer);
+  if (ocAbortCtrl) {
+    try { ocAbortCtrl.abort(); } catch (_) {}
+    ocAbortCtrl = null;
+  }
+  const initSendBtn = document.getElementById('btnSendToTrade');
+  if (initSendBtn) initSendBtn.disabled = true;
+  const initChartWrap = document.getElementById('payoffChartWrap');
+  if (initChartWrap) initChartWrap.classList.add('hidden');
+
+  const staticDiffersFromHtmlDefault = hasNonDefaultStaticDomValues();
+  let navType = 'navigate';
+  try {
+    const entries = typeof performance !== 'undefined' && performance.getEntriesByType
+      ? performance.getEntriesByType('navigation')
+      : [];
+    if (entries && entries[0] && entries[0].type) navType = entries[0].type;
+  } catch (_) {}
 
   // After-hours default checkbox for OCR
   const ssAfter = document.getElementById('ssAfterHours');
   if (ssAfter) ssAfter.checked = !isNyMarketOpen;
 
   const tplSel = document.getElementById('ocTemplateSelect');
-  tplSel.innerHTML = '<option value="">— 載入策略範本 (S01–S14 / 進階) —</option>' +
-    cachedStrategies.map((s) => `<option value="${esc(s.id)}">${esc(s.id)}｜${esc(s.name_zh)} (${esc(s.excel_cell)})</option>`).join('');
+  if (tplSel) {
+    tplSel.innerHTML = '<option value="">— 載入策略範本 (S01–S14 / 進階) —</option>' +
+      cachedStrategies.map((s) => `<option value="${esc(s.id)}">${esc(s.id)}｜${esc(s.name_zh)} (${esc(s.excel_cell)})</option>`).join('');
+  }
 
-  tplSel.addEventListener('change', () => {
-    if (!tplSel.value) return;
-    loadStrategyIntoOrderCheck(tplSel.value);
-  });
-
-  // Bind immediate stale-clearing + recalculation on ALL inputs & selects
-  const watchedIds = [
-    'ocIntent', 'ocMode', 'ocSymbol', 'ocNetType', 'ocPrice', 'ocSets', 'ocMult', 'ocFees',
-    'ocCustomTpPct', 'ocTargetNetDollars', 'ocDebitMode', 'ocCollarCloseMode',
-    'ocCollarCallEntryCredit', 'ocCollarPutEntryDebit', 'ocCollarPutClosePrice', 'ocCollarCallClosePrice',
-    'ocTick', 'ocTickCustom', 'ocCurrentClosePrice', 'ocPriceSource', 'ocIncludeFees',
-    'ocVerifiedCash', 'ocVerifiedShares', 'ocReserveFloor', 'ocSettlementSession', 'ocSpotRef',
-    'gkSpot', 'gkStrike', 'gkDte', 'gkIv', 'gkRate',
-  ];
-  watchedIds.forEach((id) => {
-    const el = document.getElementById(id);
-    if (!el) return;
-    const handler = () => {
-      if (id === 'ocTick') {
-        const wrap = document.getElementById('ocTickCustomWrap');
-        if (wrap) wrap.classList.toggle('hidden', el.value !== 'CUSTOM');
+  if (tplSel && !ocBoundTargets.has(tplSel)) {
+    ocBoundTargets.add(tplSel);
+    tplSel.addEventListener('change', () => {
+      if (ocrResultSuspended) {
+        tplSel.value = '';
+        showToast('上一單已鎖定。想改組數，請先取消匯入。', true);
+        return;
       }
-      if (id === 'ocSymbol') {
-        const curSym = (el.value || '').trim().toUpperCase();
-        syncXspSettlementHint();
-        if (curSym !== lastOrderCheckSymbol) {
-          const legSyms = new Set(ocLegs.map((l) => String(l.symbol || '').trim().toUpperCase()).filter(Boolean));
-          if (legSyms.size <= 1) {
-            ocLegs.forEach((l) => { l.symbol = curSym; });
+      if (!tplSel.value) return;
+      loadStrategyIntoOrderCheck(tplSel.value);
+    });
+
+    // Bind immediate stale-clearing + recalculation on ALL inputs & selects
+    const watchedIds = [
+      'ocIntent', 'ocMode', 'ocSymbol', 'ocNetType', 'ocPrice', 'ocSets', 'ocMult', 'ocFees',
+      'ocCustomTpPct', 'ocTargetNetDollars', 'ocDebitMode', 'ocCollarCloseMode',
+      'ocCollarCallEntryCredit', 'ocCollarPutEntryDebit', 'ocCollarPutClosePrice', 'ocCollarCallClosePrice',
+      'ocTick', 'ocTickCustom', 'ocCurrentClosePrice', 'ocPriceSource', 'ocIncludeFees',
+      'ocVerifiedCash', 'ocVerifiedShares', 'ocReserveFloor', 'ocSettlementSession', 'ocSpotRef',
+      'gkSpot', 'gkStrike', 'gkDte', 'gkIv', 'gkRate',
+    ];
+    watchedIds.forEach((id) => {
+      const el = document.getElementById(id);
+      if (!el) return;
+      const handler = () => {
+        if (ocrResultSuspended) return;
+        if (ocPartialRestoreBlocked) return;
+        if (id === 'ocTick') {
+          const wrap = document.getElementById('ocTickCustomWrap');
+          if (wrap) wrap.classList.toggle('hidden', el.value !== 'CUSTOM');
+        }
+        if (id === 'ocSymbol') {
+          const curSym = (el.value || '').trim().toUpperCase();
+          syncXspSettlementHint();
+          if (curSym !== lastOrderCheckSymbol) {
+            const legSyms = new Set(ocLegs.map((l) => String(l.symbol || '').trim().toUpperCase()).filter(Boolean));
+            if (legSyms.size <= 1) {
+              ocLegs.forEach((l) => { l.symbol = curSym; });
+            }
+            lastOrderCheckSymbol = curSym;
+            clearOrderCheckVerification('標的已切換');
           }
-          lastOrderCheckSymbol = curSym;
-          clearOrderCheckVerification('標的已切換');
         }
-      }
-      if (id === 'ocNetType') {
-        const cc = document.getElementById('ocCurrentClosePrice');
-        if (cc && cc.value) cc.value = '';
-      }
-      if (id === 'ocCollarCloseMode') {
-        // Issue A: Switching Collar close scope IMMEDIATELY clears stale close prices & old P&L!
-        ['ocCurrentClosePrice', 'ocCollarPutClosePrice', 'ocCollarCallClosePrice'].forEach((cid) => {
-          const cel = document.getElementById(cid);
-          if (cel && cel.value) cel.value = '';
-        });
-        syncCollarSubFields(true);
-      }
-      if (id === 'ocMult') {
-        // Only sync global ocMult to option legs when all option legs currently share a single uniform multiplier
-        const newM = (el.value || '').trim();
-        const optM = new Set(ocLegs.filter((l) => l.asset_class !== 'STOCK').map((l) => String(l.multiplier || '100')));
-        if (optM.size <= 1) {
-          ocLegs.forEach((l) => {
-            if (l.asset_class !== 'STOCK') l.multiplier = newM;
+        if (id === 'ocNetType') {
+          const cc = document.getElementById('ocCurrentClosePrice');
+          if (cc && cc.value) cc.value = '';
+        }
+        if (id === 'ocCollarCloseMode') {
+          ['ocCurrentClosePrice', 'ocCollarPutClosePrice', 'ocCollarCallClosePrice'].forEach((cid) => {
+            const cel = document.getElementById(cid);
+            if (cel && cel.value) cel.value = '';
           });
+          syncCollarSubFields(true);
         }
+        if (id === 'ocMult') {
+          const newM = (el.value || '').trim();
+          const optM = new Set(ocLegs.filter((l) => l.asset_class !== 'STOCK').map((l) => String(l.multiplier || '100')));
+          if (optM.size <= 1) {
+            ocLegs.forEach((l) => {
+              if (l.asset_class !== 'STOCK') l.multiplier = newM;
+            });
+          }
+        }
+        persistDraftEnvelope('MANUAL_EDIT');
+        markDirtyAndSchedule();
+      };
+      el.addEventListener('input', handler);
+      el.addEventListener('change', handler);
+    });
+
+    // Quick TP % chips
+    document.querySelectorAll('#tpQuickChips .tp-chip').forEach((chip) => {
+      chip.addEventListener('click', () => {
+        if (ocrResultSuspended || ocPartialRestoreBlocked) return;
+        chip.classList.toggle('active');
+        persistDraftEnvelope('MANUAL_EDIT');
+        markDirtyAndSchedule();
+      });
+    });
+
+    // Inline '?' Help popovers
+    document.querySelectorAll('.help-q').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const info = FIELD_HELP[btn.dataset.help];
+        if (!info) return;
+        openModal(`❓ 教學說明：${info.title}`, `
+          <div class="pos-card" style="display:flex;flex-direction:column;gap:8px;">
+            <div><strong>1. 呢個數字／欄位係乜：</strong><br/>${esc(info.what)}</div>
+            <div><strong>2. 喺 IBKR / Futu 邊度搵：</strong><br/>${esc(info.where)}</div>
+            <div><strong>3. 應該填每股價格定總金額：</strong><br/>${esc(info.unit)}</div>
+            <div><strong>4. 實際輸入例子：</strong><br/>${esc(info.example)}</div>
+            <div class="alert-item warn"><strong>5. 常見錯誤：</strong>${esc(info.mistakes)}</div>
+          </div>
+        `);
+      });
+    });
+
+    document.getElementById('btnAddOcLeg').addEventListener('click', () => {
+      if (ocrResultSuspended) {
+        showToast('上一單已鎖定。想改組數，請先取消匯入。', true);
+        return;
       }
-      markDirtyAndSchedule();
+      if (ocPartialRestoreBlocked) return;
+      ocLegs.push({ asset_class: 'OPTION', right: 'PUT', side: 'BUY', strike: '95', expiry: defaultExpiryNy, ratio: '1', multiplier: '100' });
+      renderLegsEditor();
+      persistDraftEnvelope('MANUAL_EDIT');
+      markDirtyAndSchedule(true);
+    });
+
+    document.getElementById('btnRunOrderCheck').addEventListener('click', () => {
+      if (ocrResultSuspended) {
+        showToast('上一單已鎖定。想改組數，請先取消匯入。', true);
+        return;
+      }
+      if (!verifyDomMatchesActiveDraft('manual_run')) return;
+      clearTimeout(ocDebounceTimer);
+      runOrderCheck(++ocReqSeq);
+    });
+
+    document.getElementById('btnJumpToResult').addEventListener('click', () => {
+      document.getElementById('ocResultCard')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    });
+
+    document.getElementById('btnPresetBug01').addEventListener('click', () => {
+      if (ocrResultSuspended) {
+        showToast('上一單已鎖定。想改組數，請先取消匯入。', true);
+        return;
+      }
+      ocPartialRestoreBlocked = false;
+      ocPartialRestoreReason = '';
+      legsEditorGen += 1;
+      if (document.activeElement && document.activeElement.closest && document.activeElement.closest('#ocLegsList')) {
+        document.activeElement.blur();
+      }
+      clearOrderCheckVerification('載入衝突測試範本');
+      document.getElementById('ocMode').value = 'NEW_TRADE';
+      document.getElementById('ocIntent').value = 'S04';
+      document.getElementById('ocSymbol').value = 'TEST';
+      lastOrderCheckSymbol = 'TEST';
+      syncXspSettlementHint();
+      document.getElementById('ocNetType').value = 'CREDIT';
+      document.getElementById('ocPrice').value = '2.00';
+      document.getElementById('ocSets').value = '1';
+      document.getElementById('ocMult').value = '100';
+      document.getElementById('ocFees').value = '0';
+      ocLegs = [
+        { asset_class: 'OPTION', right: 'PUT', side: 'SELL', strike: '95', expiry: defaultExpiryNy, ratio: '1', multiplier: '100' },
+        { asset_class: 'OPTION', right: 'PUT', side: 'BUY', strike: '100', expiry: defaultExpiryNy, ratio: '1', multiplier: '100' },
+      ];
+      renderLegsEditor();
+      persistDraftEnvelope('MANUAL_EDIT');
+      markDirtyAndSchedule(true);
+      showToast('已載入方向與收付衝突測試：意圖 Bull Put，實際 Sell 95P + Buy 100P 並輸入 Credit $2');
+    });
+
+    document.getElementById('btnPresetMcMeal')?.addEventListener('click', () => {
+      if (ocrResultSuspended) {
+        showToast('上一單已鎖定。想改組數，請先取消匯入。', true);
+        return;
+      }
+      loadStrategyIntoOrderCheck('MC_FULL_MEAL');
+      showToast('已載入 麥記全餐（200 股正股 + 1 張 Short Call + 預設 0 張 Put）');
+    });
+
+    document.getElementById('btnPresetT10').addEventListener('click', () => {
+      if (ocrResultSuspended) {
+        showToast('上一單已鎖定。想改組數，請先取消匯入。', true);
+        return;
+      }
+      loadStrategyIntoOrderCheck('PERSONAL_MC_2_1');
+      showToast('已載入 個人 2:1 雙賣（NVDA 2 Short Put + 1 Short Call）');
+    });
+
+    document.getElementById('btnSendToTrade').addEventListener('click', () => {
+      if (ocrResultSuspended) {
+        showToast('上一單已鎖定。想改組數，請先取消匯入。', true);
+        return;
+      }
+      if (!verifyDomMatchesActiveDraft('send_to_trade')) {
+        showToast('草稿未完整還原，請重新核對後先可記帳', true);
+        return;
+      }
+      if (onSendToTradeCallback) {
+        onSendToTradeCallback(collectOrderCheckPayload());
+      }
+    });
+
+    initScreenshotAndOcr();
+  }
+
+  // Idempotent pageshow / visibilitychange integrity guards (covers BFCache & post-pageshow silent autofill!)
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function' && !window.__wbOcLifecycleBound) {
+    window.__wbOcLifecycleBound = true;
+    const handleRestoreCheck = (evtName) => {
+      verifyDomMatchesActiveDraft(evtName);
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(() => verifyDomMatchesActiveDraft(`${evtName}_raf`));
+      }
     };
-    el.addEventListener('input', handler);
-    el.addEventListener('change', handler);
-  });
+    window.addEventListener('pageshow', (e) => {
+      handleRestoreCheck(e && e.persisted ? 'pageshow_bfcache' : 'pageshow');
+    });
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') handleRestoreCheck('visibility_resume');
+      });
+    }
+  }
+
   syncXspSettlementHint();
 
-  // Quick TP % chips
-  document.querySelectorAll('#tpQuickChips .tp-chip').forEach((chip) => {
-    chip.addEventListener('click', () => {
-      chip.classList.toggle('active');
-      markDirtyAndSchedule();
-    });
-  });
-
-  // Inline '?' Help popovers
-  document.querySelectorAll('.help-q').forEach((btn) => {
-    btn.addEventListener('click', (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      const info = FIELD_HELP[btn.dataset.help];
-      if (!info) return;
-      openModal(`❓ 教學說明：${info.title}`, `
-        <div class="pos-card" style="display:flex;flex-direction:column;gap:8px;">
-          <div><strong>1. 呢個數字／欄位係乜：</strong><br/>${esc(info.what)}</div>
-          <div><strong>2. 喺 IBKR / Futu 邊度搵：</strong><br/>${esc(info.where)}</div>
-          <div><strong>3. 應該填每股價格定總金額：</strong><br/>${esc(info.unit)}</div>
-          <div><strong>4. 實際輸入例子：</strong><br/>${esc(info.example)}</div>
-          <div class="alert-item warn"><strong>5. 常見錯誤：</strong>${esc(info.mistakes)}</div>
-        </div>
-      `);
-    });
-  });
-
-  document.getElementById('btnAddOcLeg').addEventListener('click', () => {
-    ocLegs.push({ asset_class: 'OPTION', right: 'PUT', side: 'BUY', strike: '95', expiry: defaultExpiryNy, ratio: '1', multiplier: '100' });
-    renderLegsEditor();
-    markDirtyAndSchedule(true);
-  });
-
-  document.getElementById('btnRunOrderCheck').addEventListener('click', () => {
-    clearTimeout(ocDebounceTimer);
-    runOrderCheck(++ocReqSeq);
-  });
-
-  document.getElementById('btnJumpToResult').addEventListener('click', () => {
-    document.getElementById('ocResultCard')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-  });
-
-  // BUG 01 Reproduction Preset (Bull Put intent + Bear Put legs + Net Credit $2 -> RED BLOCK!)
-  document.getElementById('btnPresetBug01').addEventListener('click', () => {
-    ocrResultSuspended = false;
-    ocrSuspendedReason = '';
-    legsEditorGen += 1;
-    if (document.activeElement && document.activeElement.closest && document.activeElement.closest('#ocLegsList')) {
-      document.activeElement.blur();
+  // R7 Atomic Restore vs Partial-Restore Detection
+  const verified = readVerifiedDraftEnvelope();
+  if (navType === 'reload' && !staticDiffersFromHtmlDefault) {
+    resetToFreshDemoDraft(true);
+  } else if (verified && !verified.invalid && verified.envelope) {
+    const env = verified.envelope;
+    const domIsHtmlDefault = !staticDiffersFromHtmlDefault;
+    const domMatchesEnv = domMatchesValues(env.values);
+    if (!domIsHtmlDefault && !domMatchesEnv) {
+      ocLegs = [
+        { asset_class: 'OPTION', right: 'PUT', side: 'SELL', strike: '100', expiry: defaultExpiryNy, ratio: '1', multiplier: '100' },
+        { asset_class: 'OPTION', right: 'PUT', side: 'BUY', strike: '95', expiry: defaultExpiryNy, ratio: '1', multiplier: '100' },
+      ];
+      renderLegsEditor();
+      enterPartialRestoreBlockedState('瀏覽器還原之表單值與已保存完整草稿不符，已停止計算以防混合錯誤資料。');
+    } else {
+      ocPartialRestoreBlocked = false;
+      ocPartialRestoreReason = '';
+      restoreSimulatorDraftSnapshot(env);
+      ocActiveDraft = env;
+      ocDraftVersion = Number(env.draftVersion || 1);
+      if (env.ocrSuspended) {
+        ocrPrevDraftSnapshot = JSON.parse(JSON.stringify(env.ocrPrevDraftSnapshot));
+        ocrResultSuspended = true;
+        ocrSuspendedReason = env.ocrSuspendedReason || '返回頁面時仍處於匯入暫停狀態';
+        suspendPreviousResultForOcr(ocrSuspendedReason);
+      } else {
+        runOrderCheck(++ocReqSeq);
+      }
     }
-    clearOrderCheckVerification('載入衝突測試範本');
-    document.getElementById('ocMode').value = 'NEW_TRADE';
-    document.getElementById('ocIntent').value = 'S04';
-    document.getElementById('ocSymbol').value = 'TEST';
-    lastOrderCheckSymbol = 'TEST';
-    syncXspSettlementHint();
-    document.getElementById('ocNetType').value = 'CREDIT';
-    document.getElementById('ocPrice').value = '2.00';
-    document.getElementById('ocSets').value = '1';
-    document.getElementById('ocMult').value = '100';
-    document.getElementById('ocFees').value = '0';
+  } else if (staticDiffersFromHtmlDefault || (verified && verified.invalid)) {
+    // Browser restored partial static fields (e.g., NVDA + 2 sets) WITHOUT a matching complete draft envelope!
     ocLegs = [
-      { asset_class: 'OPTION', right: 'PUT', side: 'SELL', strike: '95', expiry: defaultExpiryNy, ratio: '1', multiplier: '100' },
-      { asset_class: 'OPTION', right: 'PUT', side: 'BUY', strike: '100', expiry: defaultExpiryNy, ratio: '1', multiplier: '100' },
+      { asset_class: 'OPTION', right: 'PUT', side: 'SELL', strike: '100', expiry: defaultExpiryNy, ratio: '1', multiplier: '100' },
+      { asset_class: 'OPTION', right: 'PUT', side: 'BUY', strike: '95', expiry: defaultExpiryNy, ratio: '1', multiplier: '100' },
     ];
     renderLegsEditor();
-    markDirtyAndSchedule(true);
-    showToast('已載入方向與收付衝突測試：意圖 Bull Put，實際 Sell 95P + Buy 100P 並輸入 Credit $2');
-  });
+    enterPartialRestoreBlockedState(
+      verified && verified.invalid
+        ? `草稿校驗失敗（${verified.reason}），無法安全重建完整期權腿。`
+        : '瀏覽器僅還原部分靜態欄位（例如標的或組數），缺少完整期權腿版本紀錄，已停止計算並封鎖入帳。'
+    );
+  } else {
+    resetToFreshDemoDraft(true);
+  }
 
-  document.getElementById('btnPresetMcMeal')?.addEventListener('click', () => {
-    loadStrategyIntoOrderCheck('MC_FULL_MEAL');
-    showToast('已載入 麥記全餐（200 股正股 + 1 張 Short Call + 預設 0 張 Put）');
-  });
-
-  document.getElementById('btnPresetT10').addEventListener('click', () => {
-    loadStrategyIntoOrderCheck('PERSONAL_MC_2_1');
-    showToast('已載入 個人 2:1 雙賣（NVDA 2 Short Put + 1 Short Call）');
-  });
-
-  document.getElementById('btnSendToTrade').addEventListener('click', () => {
-    if (onSendToTradeCallback) {
-      onSendToTradeCallback(collectOrderCheckPayload());
-    }
-  });
-
-  initScreenshotAndOcr();
-  renderLegsEditor();
-  runOrderCheck(++ocReqSeq);
+  if (typeof requestAnimationFrame === 'function') {
+    requestAnimationFrame(() => verifyDomMatchesActiveDraft('post_init_raf'));
+  }
 }
 
 export function getDefaultExpiryNy() {
@@ -388,6 +817,10 @@ export function getDefaultExpiryNy() {
 }
 
 export function loadStrategyIntoOrderCheck(strategyId) {
+  if (ocrResultSuspended) {
+    showToast('上一單已鎖定。想改組數，請先取消匯入。', true);
+    return;
+  }
   const s = cachedStrategies.find((x) => x.id === strategyId);
   if (!s) return;
   // Issue 01 FIX: Bump generation BEFORE blurring any focused leg input so blur-triggered `change` cannot overwrite the new template's legs!
@@ -422,15 +855,136 @@ export function loadStrategyIntoOrderCheck(strategyId) {
     ratio: l.ratio || '1',
     multiplier: l.multiplier || (l.asset_class === 'STOCK' ? '1' : '100'),
   }));
+  ocPartialRestoreBlocked = false;
+  ocPartialRestoreReason = '';
   renderLegsEditor();
-  ocrResultSuspended = false;
-  ocrSuspendedReason = '';
+  persistDraftEnvelope('MANUAL_EDIT');
   markDirtyAndSchedule(true);
 }
 
+function getSimulatorLockableControls() {
+  const controls = [];
+  const seen = new Set();
+  const addEl = (el) => {
+    if (!el || seen.has(el)) return;
+    if (typeof el.closest === 'function' && el.closest('#advScreenshotDetails')) return;
+    seen.add(el);
+    controls.push(el);
+  };
+  SIM_VALUE_FIELD_IDS.forEach((id) => addEl(document.getElementById(id)));
+  SIM_CHECKBOX_FIELD_IDS.forEach((id) => addEl(document.getElementById(id)));
+  SIM_ACTION_BTN_IDS.forEach((id) => addEl(document.getElementById(id)));
+  document.querySelectorAll('#ocLegsList select, #ocLegsList input, #ocLegsList button').forEach(addEl);
+  document.querySelectorAll('#tpQuickChips .tp-chip').forEach(addEl);
+  document.querySelectorAll('#gkLegIvsList input[data-leg-iv]').forEach(addEl);
+  return controls;
+}
+
+function captureSimulatorDraftSnapshot() {
+  const values = {};
+  SIM_VALUE_FIELD_IDS.forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) values[id] = el.value;
+  });
+  const checks = {};
+  SIM_CHECKBOX_FIELD_IDS.forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) checks[id] = Boolean(el.checked);
+  });
+  const activeTpChips = Array.from(document.querySelectorAll('#tpQuickChips .tp-chip.active')).map((c) => c.dataset.pct);
+  const legIvs = {};
+  document.querySelectorAll('#gkLegIvsList input[data-leg-iv]').forEach((inp) => {
+    legIvs[inp.dataset.legIv] = inp.value;
+  });
+  return {
+    values,
+    checks,
+    activeTpChips,
+    legIvs,
+    legs: ocLegs.map((l) => ({ ...l })),
+    lastOrderCheckSymbol,
+  };
+}
+
+function restoreSimulatorDraftSnapshot(snap) {
+  if (!snap) return;
+  legsEditorGen += 1;
+  SIM_VALUE_FIELD_IDS.forEach((id) => {
+    const el = document.getElementById(id);
+    if (el && Object.prototype.hasOwnProperty.call(snap.values, id)) {
+      el.value = snap.values[id];
+    }
+  });
+  SIM_CHECKBOX_FIELD_IDS.forEach((id) => {
+    const el = document.getElementById(id);
+    if (el && Object.prototype.hasOwnProperty.call(snap.checks, id)) {
+      el.checked = Boolean(snap.checks[id]);
+    }
+  });
+  const tickWrap = document.getElementById('ocTickCustomWrap');
+  if (tickWrap) tickWrap.classList.toggle('hidden', document.getElementById('ocTick')?.value !== 'CUSTOM');
+  const activeSet = new Set(snap.activeTpChips || []);
+  document.querySelectorAll('#tpQuickChips .tp-chip').forEach((chip) => {
+    chip.classList.toggle('active', activeSet.has(chip.dataset.pct));
+  });
+  ocLegs = (snap.legs || []).map((l) => ({ ...l }));
+  lastOrderCheckSymbol = snap.lastOrderCheckSymbol || (document.getElementById('ocSymbol')?.value || '').trim().toUpperCase();
+  syncXspSettlementHint();
+  renderLegsEditor();
+  document.querySelectorAll('#gkLegIvsList input[data-leg-iv]').forEach((inp) => {
+    if (snap.legIvs && Object.prototype.hasOwnProperty.call(snap.legIvs, inp.dataset.legIv)) {
+      inp.value = snap.legIvs[inp.dataset.legIv];
+    }
+  });
+}
+
+function lockSimulatorDraftForOcr() {
+  const controls = getSimulatorLockableControls();
+  controls.forEach((el) => {
+    if (!ocrLockedRecords.has(el)) {
+      const prevAria = typeof el.getAttribute === 'function' ? el.getAttribute('aria-disabled') : null;
+      ocrLockedRecords.set(el, {
+        prevDisabled: Boolean(el.disabled),
+        prevAriaDisabled: prevAria,
+      });
+    }
+    if (document.activeElement === el && typeof el.blur === 'function') {
+      try { el.blur(); } catch (_) {}
+    }
+    el.disabled = true;
+    if (typeof el.setAttribute === 'function') el.setAttribute('aria-disabled', 'true');
+  });
+  const banner = document.getElementById('ocDraftLockedBanner');
+  if (banner) {
+    banner.textContent = '🔒 上一單已鎖定。想改組數，請先取消匯入。';
+    banner.classList.remove('hidden');
+  }
+}
+
+function unlockSimulatorDraftForOcr() {
+  ocrLockedRecords.forEach((rec, el) => {
+    el.disabled = Boolean(rec.prevDisabled);
+    if (typeof el.removeAttribute === 'function' && typeof el.setAttribute === 'function') {
+      if (rec.prevAriaDisabled === null || rec.prevAriaDisabled === undefined) {
+        el.removeAttribute('aria-disabled');
+      } else {
+        el.setAttribute('aria-disabled', rec.prevAriaDisabled);
+      }
+    }
+  });
+  ocrLockedRecords.clear();
+  const banner = document.getElementById('ocDraftLockedBanner');
+  if (banner) banner.classList.add('hidden');
+}
+
 function suspendPreviousResultForOcr(reason = '新預覽待核對或已被阻擋') {
+  if (!ocrResultSuspended) {
+    ocrPrevDraftSnapshot = captureSimulatorDraftSnapshot();
+  }
   ocrResultSuspended = true;
   ocrSuspendedReason = reason;
+  lockSimulatorDraftForOcr();
+  persistDraftEnvelope('OCR_SUSPENDED');
   ocReqSeq += 1;
   clearTimeout(ocDebounceTimer);
   if (ocAbortCtrl) {
@@ -450,7 +1004,8 @@ function suspendPreviousResultForOcr(reason = '新預覽待核對或已被阻擋
           <div><span class="tag tag-warn">已暫停顯示上一單</span> <strong>⏸️ 新資料未套入，已暫停顯示上一單結果</strong></div>
         </div>
         <p style="margin:8px 0;font-weight:600;">${esc(reason)}</p>
-        <p class="muted-note">原模擬器草稿已安全保留且未寫入任何交易；為免誤將上一單（或預設範例）嘅綠燈、風險金額、止賺表及盈虧圖當成新匯入內容，系統已收起舊結果並停用入帳按鈕。</p>
+        <p style="margin:6px 0;font-weight:700;color:var(--warn);">🔒 上一單已鎖定。想改組數，請先取消匯入。</p>
+        <p class="muted-note">原模擬器草稿已完整快照並暫時鎖定（未寫入任何交易）；為免誤將上一單（或預設範例）嘅綠燈、風險金額、止賺表及盈虧圖當成新匯入內容，系統已收起舊結果並停用入帳按鈕。</p>
         <div class="btn-row" style="margin-top:10px;">
           <button type="button" class="btn btn-secondary" id="btnResumePrevFromResult">取消匯入，返回上一單</button>
         </div>
@@ -475,7 +1030,7 @@ function clearPayoffCanvas(msg = '資料已修改，正在重新計算…') {
 }
 
 function markDirtyAndSchedule(immediate = false) {
-  if (ocrResultSuspended) return;
+  if (ocrResultSuspended || ocPartialRestoreBlocked) return;
   const seq = ++ocReqSeq;
   if (ocAbortCtrl) {
     try { ocAbortCtrl.abort(); } catch (_) {}
@@ -513,8 +1068,14 @@ function renderGreeksLegIvs(preserveExisting = true) {
     </label>
   `).join('');
   wrap.querySelectorAll('input[data-leg-iv]').forEach((inp) => {
-    inp.addEventListener('input', () => markDirtyAndSchedule());
-    inp.addEventListener('change', () => markDirtyAndSchedule());
+    inp.addEventListener('input', () => {
+      if (ocrResultSuspended) return;
+      markDirtyAndSchedule();
+    });
+    inp.addEventListener('change', () => {
+      if (ocrResultSuspended) return;
+      markDirtyAndSchedule();
+    });
   });
 }
 
@@ -548,6 +1109,7 @@ function renderLegsEditor() {
     const myLegRef = ocLegs[idx];
     row.querySelectorAll('select, input').forEach((el) => {
       const updateField = () => {
+        if (ocrResultSuspended) return;
         // Issue 01 FIX: Ignore stale blur/change events from detached or superseded leg editors!
         if (myGen !== legsEditorGen || !container.contains(el) || ocLegs[idx] !== myLegRef) return;
         const f = el.dataset.field;
@@ -574,6 +1136,7 @@ function renderLegsEditor() {
         } else {
           renderGreeksLegIvs(true);
         }
+        persistDraftEnvelope('MANUAL_EDIT');
         markDirtyAndSchedule();
       };
       el.addEventListener('input', updateField);
@@ -582,10 +1145,12 @@ function renderLegsEditor() {
   });
   container.querySelectorAll('.btn-del-leg').forEach((btn) => {
     btn.addEventListener('click', () => {
+      if (ocrResultSuspended) return;
       if (myGen !== legsEditorGen || ocLegs.length <= 1) return;
       ocLegs.splice(Number(btn.dataset.idx), 1);
       clearOrderCheckVerification('', { clearVerification: false, clearQuotes: true, clearAllGreeks: true });
       renderLegsEditor();
+      persistDraftEnvelope('MANUAL_EDIT');
       markDirtyAndSchedule(true);
     });
   });
@@ -737,7 +1302,8 @@ function renderSafetyBanner(safety) {
 }
 
 export async function runOrderCheck(seq = ocReqSeq) {
-  if (ocrResultSuspended) return;
+  if (ocrResultSuspended || ocPartialRestoreBlocked) return;
+  if (!verifyDomMatchesActiveDraft('pre_calc')) return;
   const out = document.getElementById('ocResultArea');
   const chartWrap = document.getElementById('payoffChartWrap');
   const sendBtn = document.getElementById('btnSendToTrade');
@@ -747,8 +1313,10 @@ export async function runOrderCheck(seq = ocReqSeq) {
     }
     ocAbortCtrl = new AbortController();
     const payload = collectOrderCheckPayload();
+    const draftVerAtRequest = ocDraftVersion;
     const res = await api('/api/order-check', { method: 'POST', body: payload, signal: ocAbortCtrl.signal });
-    if (seq !== ocReqSeq || ocrResultSuspended) return; // Discard stale or suspended async response!
+    if (seq !== ocReqSeq || ocrResultSuspended || ocPartialRestoreBlocked || draftVerAtRequest !== ocDraftVersion) return;
+    if (!verifyDomMatchesActiveDraft('post_calc')) return;
 
     applyValidationHighlights(res.validation_errors || []);
 
@@ -1189,6 +1757,12 @@ function initScreenshotAndOcr() {
   const editDiffAlert = document.getElementById('ocrEditDiffAlert');
   const qtyModeBox = document.getElementById('ocrQtyModeBox');
   let loadedImg = null;
+  let imageGeneration=0;
+  clearOcrImage=()=>{
+    imageGeneration++;loadedImg=null;
+    if(fileEl)fileEl.value='';
+    if(canvas){canvas.width=0;canvas.height=0;canvas.classList.add('hidden');}
+  };
 
   const currentOcrInputSig = () => JSON.stringify({
     raw: (ocrTextEl?.value || '').trim(),
@@ -1568,6 +2142,12 @@ function initScreenshotAndOcr() {
       try { ocrAbortCtrl.abort(); } catch (_) {}
       ocrAbortCtrl = null;
     }
+    ocReqSeq += 1;
+    clearTimeout(ocDebounceTimer);
+    if (ocAbortCtrl) {
+      try { ocAbortCtrl.abort(); } catch (_) {}
+      ocAbortCtrl = null;
+    }
     lastOcrParsed = null;
     ocrDraft = null;
     if (ocrTextEl) ocrTextEl.value = '';
@@ -1586,8 +2166,15 @@ function initScreenshotAndOcr() {
     if (incAlert) { incAlert.textContent = ''; incAlert.classList.add('hidden'); }
     document.getElementById('ssVerifyBox')?.classList.add('hidden');
 
+    const snapToRestore = ocrPrevDraftSnapshot;
+    ocrPrevDraftSnapshot = null;
+    unlockSimulatorDraftForOcr();
     ocrResultSuspended = false;
     ocrSuspendedReason = '';
+    if (snapToRestore) {
+      restoreSimulatorDraftSnapshot(snapToRestore);
+    }
+    persistDraftEnvelope('CONFIRMED_DRAFT');
     markDirtyAndSchedule(true);
     showToast('已取消匯入並恢復上一單模擬結果（未寫入任何交易）');
   };
@@ -1712,7 +2299,9 @@ function initScreenshotAndOcr() {
       return;
     }
     const img = new Image();
+    const gen=++imageGeneration;
     img.onload = () => {
+      URL.revokeObjectURL(img.src);if(gen!==imageGeneration)return;
       loadedImg = img;
       drawBase();
       showToast('已於本機載入截圖（絕不外傳第三方），舊預覽已清空，請重新解析');
@@ -1739,7 +2328,6 @@ function initScreenshotAndOcr() {
   });
 
   document.getElementById('btnOcrSample')?.addEventListener('click', () => {
-    invalidateOcrPreview('已載入新範例文字');
     ocrTextEl.value = [
       'NVDA Dec31\u201926 155/145 Bull Put',
       'Sell 1 Dec31\u201926 155 Put (100)',
@@ -1747,6 +2335,7 @@ function initScreenshotAndOcr() {
       'Quantity 1',
       'Bid 8.00 Ask 11.95 Last 8.70',
     ].join('\n');
+    invalidateOcrPreview('已載入新範例文字');
     showToast('已填入多腿範例文字（含 iPhone Live Text 彎撇號），請按「本機解析至核對畫面」');
   });
 
@@ -1829,9 +2418,15 @@ function initScreenshotAndOcr() {
       return showToast('未能確認完整組合，已阻止套入！', true);
     }
 
-    // Issue 1 & 3: Start from a CLEAN DRAFT (NEVER inherit stale ocSets / ocFees / old legs / old multipliers!)
+    // Issue 1 & 3 & R6 & R7: Unlock & discard old snapshot, clear any partial-restore block, start from CLEAN DRAFT!
+    ocPartialRestoreBlocked = false;
+    ocPartialRestoreReason = '';
+    ocrPrevDraftSnapshot = null;
+    unlockSimulatorDraftForOcr();
+    ocrResultSuspended = false;
+    ocrSuspendedReason = '';
     legsEditorGen += 1;
-    clearOrderCheckVerification('套入 OCR 核對組合');
+    clearOrderCheckVerification('套入 OCR 核對組合', { allowDuringOcrSuspend: true });
     document.getElementById('ocFees').value = '0';
     const tgtNetEl = document.getElementById('ocTargetNetDollars');
     if (tgtNetEl) tgtNetEl.value = '';
@@ -1890,6 +2485,7 @@ function initScreenshotAndOcr() {
     document.getElementById('ssVerifyBox')?.classList.add('hidden');
 
     renderLegsEditor();
+    persistDraftEnvelope('OCR_APPLIED');
     markDirtyAndSchedule(true);
     showToast(`已由 OCR 核對畫面套入 ${ocLegs.length} 條腿（${effSets} 組，乘數 ${effMult}）至模擬器${appliedAvg ? '' : '（未有成交價，請手動輸入實際淨價）'}`);
   });

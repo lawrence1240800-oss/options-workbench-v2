@@ -3,16 +3,17 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <title>Lawrence 期權策略工作台 V2.3.4</title>
+  <title>Lawrence 期權策略工作台 V2.4.0</title>
   <link rel="manifest" href="/static/manifest.webmanifest" />
-  <link rel="stylesheet" href="/static/styles.css?v=2.3.4" />
+  <link rel="stylesheet" href="/static/styles.css?v=2.4.0" />
 </head>
 <body class="simple-mode">
   <div class="app-shell">
     <!-- Top Safety & Mode Ribbon -->
     <div class="safety-ribbon">
-      <span>🛡️ <strong>Options Workbench <span class="js-app-version">V2.3.4</span></strong>｜僅供個人記錄、研究與模擬，絕不自動落真倉、不連券商下單｜多用戶獨立空間隔離</span>
+      <span>🛡️ <strong>Options Workbench <span class="js-app-version">V2.4.0</span></strong>｜僅供個人記錄、研究與模擬，絕不自動落真倉、不連券商下單｜私人登入＋多用戶獨立帳本隔離</span>
       <div class="ribbon-toggles">
+        <span id="v24SyncBadge" class="tag tag-neutral">DEMO · 訪客示範</span>
         <button id="btnToggleSimple" class="pill-btn active" type="button">簡易模式：開</button>
         <button id="btnToggleTeach" class="pill-btn active" type="button">教學提示：開</button>
       </div>
@@ -22,11 +23,15 @@
     <header class="top-header">
       <div class="brand-row">
         <div>
-          <h1 class="brand-title">Lawrence 期權策略工作台 <span class="badge-v2 js-app-version">V2.3.4</span></h1>
+          <h1 class="brand-title">Lawrence 期權策略工作台 <span class="badge-v2 js-app-version">V2.4.0</span></h1>
           <div id="clockBar" class="clock-bar">載入時區時間（紐約 ET / Las Vegas PT）…</div>
         </div>
-        <div class="header-actions">
-          <button id="btnQuickOpenTrade" class="btn btn-primary" type="button">＋ 記一筆交易</button>
+        <div class="header-actions" style="flex-wrap:wrap;">
+          <button id="btnV24MyLive" class="btn btn-secondary hidden" type="button">我的 LIVE</button>
+          <button id="btnV24AuthModal" class="btn btn-secondary" type="button">🔐 私人登入</button>
+          <button id="btnV24AssistCreate" class="btn btn-outline" type="button">🤖 協助記帳</button>
+          <button id="btnV24AssistReview" class="btn btn-outline hidden" type="button">📱 核對代記</button>
+          <button id="btnQuickOpenTrade" class="btn btn-primary" data-write-action="true" type="button">＋ 記一筆交易</button>
           <button id="btnQuickImport" class="btn btn-secondary" type="button">匯入／備份</button>
         </div>
       </div>
@@ -191,16 +196,17 @@
 
     <!-- TAB 2: PRE-TRADE SAFETY CHECK, SIMULATOR & TAKE-PROFIT CALCULATOR -->
     <main id="tab-ordercheck" class="tab-panel">
-      <div class="sim-banner">🧪 <strong>落單前安全核對 &amp; 止賺計算機（<span class="js-app-version">V2.3.4</span>）</strong>｜嚴格分開「組合模擬股數」與「戶口已核實總股數」（絕不相加）、遵守 XSP 現金結算規格，任何輸入改動即刻清除舊結果重新計算。</div>
+      <div class="sim-banner">🧪 <strong>落單前安全核對 &amp; 止賺計算機（<span class="js-app-version">V2.4.0</span>）</strong>｜嚴格分開「組合模擬股數」與「戶口已核實總股數」（絕不相加）、遵守 XSP 現金結算規格，任何輸入改動即刻清除舊結果重新計算。</div>
       <div class="split-layout">
         <!-- Left: Input Card -->
-        <section class="card">
+        <section id="ocInputCard" class="card">
           <div class="card-head wrap-head">
             <h3>1. 落單前核對輸入</h3>
             <select id="ocTemplateSelect" class="template-select" aria-label="載入策略範本">
               <option value="">— 載入策略範本 (S01–S14 / 進階) —</option>
             </select>
           </div>
+          <div id="ocDraftLockedBanner" class="alert-item warn hidden" role="status" aria-live="polite" style="margin:8px 0;">🔒 上一單已鎖定。想改組數，請先取消匯入。</div>
 
           <div class="form-grid">
             <label>
@@ -730,6 +736,24 @@
             <button id="btnCommitRestore" class="btn btn-danger" type="button">確認還原並自動備份現況</button>
           </div>
           <div id="restoreOutput"></div>
+
+          <hr class="divider" />
+          <h4>V2.4.0 加密備份與安全雲端合併遷移（絕不覆蓋現有雲端帳本）</h4>
+          <div class="form-grid compact-grid">
+            <label>
+              <span>加密備份密碼（最少 8 字元，切勿分享）</span>
+              <input id="encBackupPass" type="password" placeholder="輸入加密／解密密碼" autocomplete="new-password" />
+            </label>
+            <div class="form-submit-cell">
+              <button id="btnDownloadEncBackup" class="btn btn-outline" type="button">下載加密備份 (.wbenc.json)</button>
+            </div>
+          </div>
+          <textarea id="migJsonText" rows="4" class="mono-textarea" placeholder="貼上舊工作區 JSON 備份或加密備份以預覽非破壞性合併…"></textarea>
+          <div class="btn-row">
+            <button id="btnPreviewSafeMigration" class="btn btn-secondary" type="button">1. 預覽非破壞合併</button>
+            <button id="btnCommitSafeMigration" class="btn btn-primary" data-write-action="true" type="button">2. 確認安全合併（不覆蓋現有雲端帳）</button>
+          </div>
+          <div id="migPreviewArea"></div>
         </section>
       </div>
     </main>
@@ -755,6 +779,19 @@
     </div>
   </div>
 
-  <script type="module" src="/static/js/app.js?v=2.3.4"></script>
+  <!-- V2.4.0 Privacy Conceal & Safe Recovery Shield (zero sensitive data) -->
+  <div id="v24PrivacyShield" class="privacy-shield hidden" role="dialog" aria-modal="true" aria-labelledby="v24ShieldTitle">
+    <div class="privacy-shield-card">
+      <div class="privacy-shield-eyebrow">🛡️ 私人畫面保護</div>
+      <h2 id="v24ShieldTitle">正在核對登入與帳本狀態…</h2>
+      <p id="v24ShieldMsg" class="muted-note">為保護私人帳本，系統會在確認伺服器連線與最新版本後才恢復顯示。</p>
+      <div id="v24ShieldActions" class="btn-row" style="justify-content:center;margin-top:14px;">
+        <button id="btnV24ShieldRetry" class="btn btn-primary" type="button">重試恢復畫面</button>
+        <button id="btnV24ShieldResetGuest" class="btn btn-secondary" type="button">清除畫面並切回訪客示範</button>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="/static/js/app.js?v=2.4.0"></script>
 </body>
 </html>

@@ -950,3 +950,48 @@ body.hide-teach .teach-hint {
   }
   .btn { width: auto; }
 }
+
+/* V2.4.0 Privacy Conceal & Safe Recovery Shield */
+body.wb-privacy-concealed .app-shell,
+body.wb-privacy-concealed .mobile-bottom-nav,
+body.wb-privacy-concealed #modalBackdrop,
+body.wb-privacy-concealed #toast {
+  visibility: hidden !important;
+  pointer-events: none !important;
+}
+.privacy-shield {
+  position: fixed;
+  inset: 0;
+  z-index: 99999;
+  background: #070d19;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+.privacy-shield.hidden {
+  display: none !important;
+}
+.privacy-shield.concealed-blank .privacy-shield-card {
+  visibility: hidden;
+}
+.privacy-shield-card {
+  width: 100%;
+  max-width: 420px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 22px 18px;
+  text-align: center;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+}
+.privacy-shield-eyebrow {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--accent);
+  margin-bottom: 8px;
+}
+.privacy-shield-card h2 {
+  margin: 0 0 8px;
+  font-size: 19px;
+}

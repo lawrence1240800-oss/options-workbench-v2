@@ -275,10 +275,20 @@ def get_calendar_and_statements(
     year: Optional[int] = None,
     start_date: Optional[str] = None,
     end_date: Optional[str] = None,
+    *, snapshot=None,
 ) -> Dict[str, Any]:
     """Calendar & Monthly Statement strictly by realized_date_ny (daily/weekly/monthly/YTD/custom),
     PLUS separate analysis by first_open_month!
     """
+    if snapshot is not None:
+        if snapshot["acc"]["id"] != account_id:
+            raise ValueError("Account mismatch")
+        rows = (dict(m, first_open_month=t["first_open_month"])
+                for t in snapshot["trades"] if not pool_id or t["pool_id"] == pool_id
+                for m in t["qa_matches"] or []
+                if (not start_date or m["realized_date_ny"] >= start_date)
+                and (not end_date or m["realized_date_ny"] <= end_date))
+        return _calendar_from_rows(rows, year)
     sql = """
         SELECT lm.realized_net_pnl, lm.realized_gross_pnl, lm.allocated_open_fee, lm.close_fee,
                lm.realized_date_ny, t.first_open_month, t.symbol, t.strategy_code, t.id AS trade_id
@@ -298,6 +308,10 @@ def get_calendar_and_statements(
         params.append(end_date)
     rows = conn.execute(sql, params).fetchall()
 
+    return _calendar_from_rows(rows, year)
+
+
+def _calendar_from_rows(rows, year):
     target_year = str(year or int(current_ny_date()[:4]))
     daily: Dict[str, Decimal] = defaultdict(lambda: ZERO)
     weekly: Dict[str, Decimal] = defaultdict(lambda: ZERO)

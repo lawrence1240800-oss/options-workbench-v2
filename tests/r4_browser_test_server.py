@@ -27,7 +27,8 @@ from backend.main import FRONTEND_DIR, app as real_app  # noqa: E402
 GATE_JS = r"""
 (() => {
   const params = new URLSearchParams(window.location.search);
-  const KIND = params.get('kind') === 'calc' ? 'calc' : 'ocr';
+  const rawKind = params.get('kind') || 'ocr';
+  const KIND = ['ocr', 'calc', 'ocr_after_cancel', 'calc_after_cancel'].includes(rawKind) ? rawKind : 'ocr';
   const TEXT_A = "NVDA Dec31\u201926 155/145 Bull Put\nSell 1 Dec31\u201926 155 Put (100) Symbol: NVDA\nBuy 1 Dec31\u201926 145 Put (100) Symbol: NVDA\nQuantity 1\nAverage Price 2.00\nNet Credit";
   const TEXT_B = "NVDA Dec31\u201926 150/145 Bull Put\nSell 1 Dec31\u201926 150 Put (100)\nBuy 1 Dec31\u201926 145 Put (50)\nQuantity 1\nAverage Price 2.00\nNet Credit";
 
@@ -74,12 +75,21 @@ GATE_JS = r"""
 
     const isCalc = /\/api\/order-check\/?$/.test(url.pathname);
     const isOcr = /\/api\/ocr\/parse-text\/?$/.test(url.pathname);
-    const isA = KIND === 'ocr'
-      ? (isOcr && bodyStr.includes('155/145 Bull Put') && bodyStr.includes('155 Put'))
-      : (isCalc && bodyStr.includes('NVDA') && /\b155\b/.test(bodyStr));
-    const isB = isOcr && bodyStr.includes('150/145 Bull Put') && bodyStr.includes('145 Put (50)');
+    let isHoldTarget = false;
+    if (KIND === 'ocr') {
+      isHoldTarget = isOcr && bodyStr.includes('155/145 Bull Put') && bodyStr.includes('155 Put');
+    } else if (KIND === 'calc') {
+      isHoldTarget = isCalc && bodyStr.includes('NVDA') && /\b155\b/.test(bodyStr);
+    } else if (KIND === 'ocr_after_cancel') {
+      // Hold B's OCR parse so user can cancel BEFORE B returns, then release B AFTER cancel!
+      isHoldTarget = isOcr && bodyStr.includes('150/145 Bull Put') && bodyStr.includes('145 Put (50)');
+    } else if (KIND === 'calc_after_cancel') {
+      // Hold a stale 3-set order-check response so user can revert/suspend/cancel, then release stale 3-set calc AFTER cancel!
+      isHoldTarget = isCalc && bodyStr.includes('NVDA') && /"sets"\s*:\s*"3"/.test(bodyStr);
+    }
+    const isB = (KIND !== 'ocr_after_cancel') && isOcr && bodyStr.includes('150/145 Bull Put') && bodyStr.includes('145 Put (50)');
 
-    const shouldHold = isA && !state.takenA;
+    const shouldHold = isHoldTarget && !state.takenA;
     if (shouldHold) state.takenA = true;
 
     const res = await realFetch(resource, init);
@@ -95,8 +105,11 @@ GATE_JS = r"""
     const bytes = await res.arrayBuffer();
     const textA = new TextDecoder().decode(bytes);
     JSON.parse(textA);
-    if (!/\b155(?:\b|P)/i.test(textA)) {
-      state.violations.push('A real JSON missing 155 signature');
+    const sigOk = KIND === 'ocr_after_cancel'
+      ? /\b150(?:\b|P)/i.test(textA)
+      : (KIND === 'calc_after_cancel' ? /2400\.00/.test(textA) : /\b155(?:\b|P)/i.test(textA));
+    if (!sigOk) {
+      state.violations.push(`Held real JSON missing expected signature for ${KIND}`);
     } else {
       state.aBytesVerified = true;
     }
@@ -112,7 +125,7 @@ GATE_JS = r"""
         state.aSignalAbortedAtRelease = Boolean(init && init.signal && init.signal.aborted);
         resolve();
       };
-      logEvent('A-held', '① A 已暫停', `HTTP ${res.status}｜bytes=${bytes.byteLength}｜含155=${state.aBytesVerified}`);
+      logEvent('A-held', '① 目標回應已暫停', `kind=${KIND}｜HTTP ${res.status}｜bytes=${bytes.byteLength}｜sigOk=${state.aBytesVerified}`);
     });
 
     // Deliver savedResp to fetch's caller; schedule step ④ in next task right after caller receives it!
@@ -149,6 +162,23 @@ GATE_JS = r"""
     const chartWrap = one('payoffChartWrap');
     const applyBtn = one('btnApplyOcrToCheck');
     const sendBtn = one('btnSendToTrade');
+    const setsEl = one('ocSets');
+
+    if (KIND === 'ocr_after_cancel' || KIND === 'calc_after_cancel') {
+      // Expected steady state AFTER cancel: Order A (1 set, $800, 153.00, GREEN, unlocked, no suspended card, no $2400)
+      const resTxt = result ? result.innerText : '';
+      const hasA = /800\.00/.test(resTxt) && /153\.00/.test(resTxt) && /×\s*1\s*張/.test(resTxt);
+      const hasStale2400 = /2,?400\.00|×\s*3\s*張/.test(resTxt);
+      const cardVis = isVisible(card);
+      const boxVis = isVisible(box);
+      const unlocked = Boolean(setsEl && !setsEl.disabled && setsEl.value === '1');
+      const sendEnabled = Boolean(sendBtn && !sendBtn.disabled);
+      return {
+        rawOk: true, boxVis, conflictOk: !boxVis, cardVis, staleMatch: hasStale2400 || cardVis || boxVis,
+        chartVis: isVisible(chartWrap), applyDisabled: Boolean(applyBtn && applyBtn.disabled), sendDisabled: !sendEnabled,
+        allClean: hasA && !hasStale2400 && !cardVis && !boxVis && unlocked && sendEnabled,
+      };
+    }
 
     const rawOk = Boolean(input && input.value === TEXT_B);
     const boxVis = isVisible(box);
@@ -170,11 +200,18 @@ GATE_JS = r"""
   function runSnapshotCheck(phase) {
     const s = inspectScreen();
     state.mutationChecks += 1;
-    if (!state.armed && state.bSeen && s.allClean) {
+    const readyToArm = KIND === 'ocr_after_cancel'
+      ? (state.takenA && s.allClean)
+      : (KIND === 'calc_after_cancel' ? (state.takenA && state.bSeen && s.allClean) : (state.bSeen && s.allClean));
+    if (!state.armed && readyToArm) {
       state.armed = true;
       if (!state.bBlockedLogged) {
         state.bBlockedLogged = true;
-        logEvent('B-blocked-on-screen', '③ 瀏覽器已顯示 B 拒絕', `150PUT+100/50+暫停卡+套入/入帳停用`);
+        logEvent(
+          'B-blocked-on-screen',
+          (KIND === 'ocr_after_cancel' || KIND === 'calc_after_cancel') ? '③ 已取消並恢復原單 A（可放行延遲舊回應）' : '③ 瀏覽器已顯示 B 拒絕',
+          (KIND === 'ocr_after_cancel' || KIND === 'calc_after_cancel') ? '1組+$800+153+已解鎖' : '150PUT+100/50+暫停卡+套入/入帳停用',
+        );
       }
       return;
     }
@@ -301,7 +338,8 @@ async def r4_test_asgi(scope, receive, send):
             return
         if path == "/__r4_test__":
             qs = parse_qs(scope.get("query_string", b"").decode("utf-8"))
-            kind = "calc" if (qs.get("kind") or ["ocr"])[0] == "calc" else "ocr"
+            raw_k = (qs.get("kind") or ["ocr"])[0]
+            kind = raw_k if raw_k in ("ocr", "calc", "ocr_after_cancel", "calc_after_cancel") else "ocr"
             html = (FRONTEND_DIR / "index.html").read_text(encoding="utf-8")
             inject = f'<script src="/__r4_gate__.js?kind={kind}"></script>\n  <script type="module"'
             assert '<script type="module"' in html

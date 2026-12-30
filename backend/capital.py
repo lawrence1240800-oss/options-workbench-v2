@@ -387,7 +387,10 @@ def calculate_trade_reserve(
     }
 
 
-def _pool_net_deposits(conn: sqlite3.Connection, pool_id: str) -> Decimal:
+def _pool_net_deposits(conn: sqlite3.Connection, pool_id: str, snapshot=None) -> Decimal:
+    if snapshot is not None:
+        return sum((d(r["amount"]) for r in snapshot["cash"] if r["pool_id"]==pool_id
+                    and r["entry_type"] in ("DEPOSIT","WITHDRAWAL","INTERNAL_TRANSFER")),ZERO)
     rows = conn.execute(
         "SELECT amount FROM cash_ledger WHERE pool_id = ? AND is_void = 0 AND entry_type IN ('DEPOSIT', 'WITHDRAWAL', 'INTERNAL_TRANSFER')",
         (pool_id,),
@@ -395,7 +398,10 @@ def _pool_net_deposits(conn: sqlite3.Connection, pool_id: str) -> Decimal:
     return sum((d(r["amount"]) for r in rows), ZERO)
 
 
-def _pool_realized_pnl(conn: sqlite3.Connection, pool_ids: List[str]) -> Decimal:
+def _pool_realized_pnl(conn: sqlite3.Connection, pool_ids: List[str], snapshot=None) -> Decimal:
+    if snapshot is not None:
+        return sum((d(m["realized_net_pnl"]) for t in snapshot["trades"] if t["pool_id"] in pool_ids
+                    for m in (t["qa_matches"] or [])),ZERO)
     if not pool_ids:
         return ZERO
     ph = ",".join("?" for _ in pool_ids)
@@ -477,10 +483,11 @@ def get_pool_status(
     conn: sqlite3.Connection,
     pool_id: str,
     as_of_ny_date: Optional[str] = None,
-    basis_mode_override: Optional[str] = None,
+    basis_mode_override: Optional[str] = None, *, snapshot=None,
 ) -> Dict[str, Any]:
     """Compute complete real-time status of a capital pool with full drill-down formulas."""
-    pool = conn.execute("SELECT * FROM capital_pools WHERE id = ?", (pool_id,)).fetchone()
+    pool = (snapshot["pool_index"].get(pool_id) if snapshot is not None else
+            conn.execute("SELECT * FROM capital_pools WHERE id = ?", (pool_id,)).fetchone())
     if not pool:
         raise ValueError(f"Capital pool not found: {pool_id}")
 
@@ -489,33 +496,34 @@ def get_pool_status(
 
     # Resolve parent container if child of shared parent (cash buffer deducted ONCE before multiplying by allocation_pct!)
     if pool["parent_pool_id"]:
-        parent = conn.execute("SELECT * FROM capital_pools WHERE id = ?", (pool["parent_pool_id"],)).fetchone()
+        parent = (snapshot["pool_index"][pool["parent_pool_id"]] if snapshot is not None else
+                  conn.execute("SELECT * FROM capital_pools WHERE id = ?", (pool["parent_pool_id"],)).fetchone())
         base_init = d(parent["initial_capital"])
         base_buf = d(parent["cash_buffer"])
-        sibling_ids = [
+        sibling_ids = [p["id"] for p in snapshot["pools"] if p["parent_pool_id"]==parent["id"]
+                       or p["id"]==parent["id"]] if snapshot is not None else [
             r["id"]
             for r in conn.execute("SELECT id FROM capital_pools WHERE parent_pool_id = ? OR id = ?", (parent["id"], parent["id"])).fetchall()
         ]
-        net_dep = _pool_net_deposits(conn, parent["id"]) + _pool_net_deposits(conn, pool_id)
-        realized_for_basis = _pool_realized_pnl(conn, sibling_ids)
-        unreal_parent = compute_unrealized_summary(conn, pool["account_id"], pool_id=None)
+        net_dep = _pool_net_deposits(conn, parent["id"],snapshot) + _pool_net_deposits(conn, pool_id,snapshot)
+        realized_for_basis = _pool_realized_pnl(conn, sibling_ids,snapshot)
         # Filter unrealized strictly to sibling pools
         unreal_val = ZERO
         missing_q = 0
         for pid_s in sibling_ids:
-            u = compute_unrealized_summary(conn, pool["account_id"], pool_id=pid_s)
+            u = compute_unrealized_summary(conn, pool["account_id"], pool_id=pid_s,snapshot=snapshot)
             unreal_val += d(u["known_unrealized_subtotal"])
             missing_q += u["missing_or_stale_count"]
     else:
         base_init = d(pool["initial_capital"])
         base_buf = d(pool["cash_buffer"])
-        net_dep = _pool_net_deposits(conn, pool_id)
-        realized_for_basis = _pool_realized_pnl(conn, [pool_id])
-        u = compute_unrealized_summary(conn, pool["account_id"], pool_id=pool_id)
+        net_dep = _pool_net_deposits(conn, pool_id,snapshot)
+        realized_for_basis = _pool_realized_pnl(conn, [pool_id],snapshot)
+        u = compute_unrealized_summary(conn, pool["account_id"], pool_id=pool_id,snapshot=snapshot)
         unreal_val = d(u["known_unrealized_subtotal"])
         missing_q = u["missing_or_stale_count"]
 
-    pool_own_realized = _pool_realized_pnl(conn, [pool_id])
+    pool_own_realized = _pool_realized_pnl(conn, [pool_id],snapshot)
     alloc_pct = d(pool["allocation_pct"])
 
     # Basis calculation: buffer deducted ONCE before applying allocation_pct!
@@ -538,7 +546,8 @@ def get_pool_status(
     allocated_amount = q2(distributable_after_buffer * alloc_pct)
 
     # Open position reserves for this pool
-    open_trades = conn.execute(
+    open_trades = [tr for tr in snapshot["trades"] if tr["pool_id"]==pool_id and
+                   tr["status"] in ("OPEN","PARTIAL")] if snapshot is not None else conn.execute(
         "SELECT * FROM trades WHERE pool_id = ? AND status IN ('OPEN', 'PARTIAL')",
         (pool_id,),
     ).fetchall()
@@ -548,11 +557,11 @@ def get_pool_status(
     reserve_breakdown: List[Dict[str, Any]] = []
 
     for tr in open_trades:
-        lots = conn.execute("SELECT * FROM position_lots WHERE trade_id = ? AND status = 'OPEN'", (tr["id"],)).fetchall()
+        lots = [lot for lot in (tr["qa_lots"] or []) if lot["status"]=="OPEN"] if snapshot is not None else conn.execute("SELECT * FROM position_lots WHERE trade_id = ? AND status = 'OPEN'", (tr["id"],)).fetchall()
         rem_sets = sum((d(l["remaining_qty"]) for l in lots), ZERO)
         if rem_sets <= ZERO:
             continue
-        legs = [dict(r) for r in conn.execute("SELECT * FROM contract_legs WHERE trade_id = ? ORDER BY leg_index", (tr["id"],)).fetchall()]
+        legs = (tr["qa_legs"] or []) if snapshot is not None else [dict(r) for r in conn.execute("SELECT * FROM contract_legs WHERE trade_id = ? ORDER BY leg_index", (tr["id"],)).fetchall()]
         res_info = calculate_trade_reserve(tr, legs, rem_sets, lots)
         open_reserve += res_info["reserve_amount"]
         if res_info["worst_loss_with_fees"] is not None:
@@ -573,7 +582,7 @@ def get_pool_status(
         )
 
     # Working order reserves
-    working_orders = conn.execute(
+    working_orders = [o for o in snapshot["orders"] if o["pool_id"]==pool_id] if snapshot is not None else conn.execute(
         "SELECT * FROM orders WHERE pool_id = ? AND status IN ('WORKING', 'PARTIAL_FILLED')",
         (pool_id,),
     ).fetchall()
@@ -808,18 +817,18 @@ def size_position(
     }
 
 
-def get_account_capital_overview(conn: sqlite3.Connection, account_id: str, as_of_ny_date: Optional[str] = None) -> Dict[str, Any]:
+def get_account_capital_overview(conn: sqlite3.Connection, account_id: str, as_of_ny_date: Optional[str] = None, *, snapshot=None) -> Dict[str, Any]:
     """Three strictly separated concepts on the homepage:
     1. Strategy Budget (Capital Pools)
     2. Book Cash (Settled vs Unsettled, by Currency)
     3. Broker Metrics (Original names, source & timestamp, or '未知')
     """
-    acc = conn.execute("SELECT * FROM accounts WHERE id = ?", (account_id,)).fetchone()
+    acc = snapshot["acc"] if snapshot is not None else conn.execute("SELECT * FROM accounts WHERE id = ?", (account_id,)).fetchone()
     if not acc:
         raise ValueError(f"Account not found: {account_id}")
-    pools = conn.execute("SELECT id FROM capital_pools WHERE account_id = ? ORDER BY created_at ASC", (account_id,)).fetchall()
-    pool_statuses = [get_pool_status(conn, p["id"], as_of_ny_date=as_of_ny_date) for p in pools]
-    book_cash = compute_book_cash(conn, account_id)
+    pools = snapshot["pools"] if snapshot is not None else conn.execute("SELECT id FROM capital_pools WHERE account_id = ? ORDER BY created_at ASC", (account_id,)).fetchall()
+    pool_statuses = [get_pool_status(conn, p["id"], as_of_ny_date=as_of_ny_date,snapshot=snapshot) for p in pools]
+    book_cash = compute_book_cash(conn, account_id,snapshot=snapshot)
 
     broker_metrics = {
         "Net Liquidation Value (NLV)": acc["broker_nlv"] or "未知",

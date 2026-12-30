@@ -168,3 +168,46 @@ def ensure_initial_accounts(conn: sqlite3.Connection) -> None:
             opening_cash=Decimal("0.00"),
             opening_date="2026-01-01",
         )
+
+
+def initialize_new_owner(unit):
+    """Generate a fresh synthetic template with no inputs, then persist it in one PG call.
+
+    The memory-only calculator receives no cookies, identity, credentials, or ledger.
+    This only runs for a brand-new account under the request's owner lock.
+    Any error aborts the PostgreSQL transaction. Never repair partial data here.
+    """
+    from .db import SCHEMA_SQL
+    from .pg_adapter import PgUnit
+    import re
+    if not isinstance(unit,PgUnit) or not unit.owner:
+        raise ValueError("unscoped initialization")
+    tables=('accounts','capital_pools','trades','contract_legs','executions',
+            'position_lots','lot_matches','cash_ledger','quotes','rule_cards')
+    parts,params,checks=[],[],[]
+    template=sqlite3.connect(':memory:')
+    try:
+        template.row_factory=sqlite3.Row
+        template.executescript(SCHEMA_SQL)
+        ensure_initial_accounts(template)
+        if template.execute("SELECT count(*) FROM trades WHERE account_id<>'ACC_DEMO'").fetchone()[0]:
+            raise ValueError('non-demo fixture')
+        for table in tables:
+            cur=template.execute('SELECT * FROM '+table+' ORDER BY rowid')
+            cols=[d[0] for d in cur.description]
+            if any(not re.fullmatch('[a-z_][a-z0-9_]*',k) or k in ('owner_user_id','rowid') for k in cols):
+                raise ValueError('unexpected template field')
+            fields=','.join('"'+k+'"' for k in cols)
+            rows=cur.fetchall()
+            if not rows:continue
+            values=','.join(['('+','.join(['?']*len(cols))+')']*len(rows))
+            parts.append(f'new_{table} AS (INSERT INTO {table} ({fields}) VALUES {values} RETURNING 1)')
+            checks.append(f'(SELECT count(*) FROM new_{table})={len(rows)}')
+            for r in rows:params.extend(r)
+    finally:
+        template.close()
+    unit.dirty=True
+    out=unit.execute('WITH '+','.join(parts)+' SELECT '+' AND '.join(checks)+' AS ok',params)
+    if not out.fetchone()['ok']:
+        unit.rollback()
+        raise ValueError('incomplete initialization')

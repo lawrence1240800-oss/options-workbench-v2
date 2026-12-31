@@ -1,6 +1,7 @@
-import { invalidateRequests, api, closeModal, downloadTextFile, esc, fmtUsd, makeIdempotencyKey, openModal, pnlClass, setCsrfToken, showToast } from './api.js?v=2.4.0';
-import { clearOrderCheckSessionDraft, clearOrderCheckVerification, getDefaultExpiryNy, initOrderCheck, loadStrategyIntoOrderCheck, runOrderCheck } from './order_check.js?v=2.4.0';
-import { clearPrivacyShield, invalidatePrivatePreview, bindV24CloudUi, noteLocalCommitVersion, startSyncStream, stopSyncStream, updateAuthHeaderUi } from './v24_cloud.js?v=2.4.0';
+import { setupManage, pctRatio } from './manage241.js?v=2.4.1';
+import { invalidateRequests, api, closeModal, downloadTextFile, esc, fmtUsd, makeIdempotencyKey, openModal, pnlClass, setCsrfToken, showToast } from './api.js?v=2.4.1';
+import { clearOrderCheckSessionDraft, clearOrderCheckVerification, getDefaultExpiryNy, initOrderCheck, loadStrategyIntoOrderCheck, runOrderCheck } from './order_check.js?v=2.4.1';
+import { clearPrivacyShield, invalidatePrivatePreview, bindV24CloudUi, noteLocalCommitVersion, startSyncStream, stopSyncStream, updateAuthHeaderUi } from './v24_cloud.js?v=2.4.1';
 
 const LOCAL_AUTOSAVE_KEY = 'wb_local_autosave_v2_1';
 
@@ -9,8 +10,14 @@ DEMO,E1,TR1,2026-10-05T10:10:00-04:00,TEST,2026-11-20,SHORT_100P_LONG_95P,OPEN,C
 DEMO,E2,TR1,2026-10-07T11:15:00-04:00,TEST,2026-11-20,SHORT_100P_LONG_95P,CLOSE,DEBIT,0.40,1,100,1.00
 DEMO,E3,TR1,2026-10-09T14:05:00-04:00,TEST,2026-11-20,SHORT_100P_LONG_95P,CLOSE,DEBIT,0.30,1,100,1.00`;
 
-let dashboardSeq=0;
+let dashboardSeq=0, sizingSeq=0;
+function clearSizing(){
+  sizingSeq++;
+  document.getElementById('sizerOutput')?.replaceChildren();
+}
 function clearScope(){
+  manage.reset();
+  clearSizing();
   invalidateRequests();
   stopSyncStream();
   dashboardSeq++;
@@ -38,6 +45,8 @@ const state = {
   security: null,
   auth: null,
 };
+
+const manage = setupManage(state,refreshAllViews,noteLocalCommitVersion);
 
 async function loadAuthStatus(startup = null) {
   try {
@@ -213,7 +222,7 @@ function bindNavigation() {
 }
 
 function openMoreMenuModal() {
-  const ver = state.health?.version || '2.4.0';
+  const ver = state.health?.version || '2.4.1';
   openModal(`更多功能（V${ver}）`, `
     <div style="display:flex;flex-direction:column;gap:10px;">
       <button type="button" class="btn btn-secondary" data-go-tab="strategies">📚 策略選擇庫（S01–S14 &amp; 課堂規則）</button>
@@ -300,7 +309,7 @@ async function refreshHealth(startup = null) {
     for(const id of ['btnManualBackup','btnPreviewRestore','btnCommitRestore','restoreJsonText'])document.getElementById(id)?.classList.add('hidden');
     document.getElementById('restoreOutput').textContent='私人帳本只接受下方預覽及非破壞合併。';
   }
-  const ver = h.version || '2.4.0';
+  const ver = h.version || '2.4.1';
   document.title = `Lawrence 期權策略工作台 V${ver}`;
   document.querySelectorAll('.js-app-version').forEach((el) => {
     el.textContent = `V${ver}`;
@@ -411,6 +420,7 @@ async function refreshDashboard(startup = null) {
   const preloaded = startup?.initial === account && state.period === 'ALL' && !state.poolId && !state.basisMode;
   const d = preloaded ? startup.dashboard : await api(`/api/dashboard?${qs.toString()}`);
   if(account!==state.accountId || seq!==dashboardSeq || (state.dashboard?.ledger_version || 0)>d.ledger_version)return;
+  clearSizing();
   state.dashboard = d;
 
   // Populate pool dropdowns
@@ -418,10 +428,13 @@ async function refreshDashboard(startup = null) {
     d.pools.map((p) => `<option value="${esc(p.pool_id)}">${esc(p.name)} (${esc(p.basis_mode)})</option>`).join('');
   const selPool = document.getElementById('selPool');
   selPool.innerHTML = poolOpts;
+  if(!d.pools.some(p=>p.pool_id===state.poolId)) state.poolId='';
   selPool.value = state.poolId;
 
   const poolOnlyOpts = d.pools.map((p) => `<option value="${esc(p.pool_id)}">${esc(p.name)}</option>`).join('');
-  document.getElementById('szPool').innerHTML = poolOnlyOpts || '<option value="">尚未建立資金池</option>';
+  const sizingPool = document.getElementById('szPool'), selectedPool = sizingPool.value;
+  sizingPool.innerHTML = poolOnlyOpts || '<option value="">尚未建立資金池</option>';
+  if (d.pools.some(p=>p.pool_id===selectedPool)) sizingPool.value = selectedPool;
   document.getElementById('impPool').innerHTML = '<option value="">不指定池</option>' + poolOnlyOpts;
   document.getElementById('selParentPool').innerHTML = '<option value="">無（獨立母池）</option>' +
     d.pools.filter((p) => p.pool_mode === 'INDEPENDENT').map((p) => `<option value="${esc(p.pool_id)}">${esc(p.name)}</option>`).join('');
@@ -482,6 +495,7 @@ async function refreshDashboard(startup = null) {
 
   renderPositions();
   renderPoolsPanel(d.pools);
+  manage.pools(d.pools);
   const positions=document.getElementById('positionsContainer');
   positions.dataset.source=preloaded ? (startup.stream ? 'sse' : 'startup') : 'api';
   positions.dataset.version=String(d.ledger_version);
@@ -587,6 +601,7 @@ function renderPositions() {
   container.querySelectorAll('.act-roll').forEach((b) => b.addEventListener('click', () => openRollModal(b.dataset.id)));
   container.querySelectorAll('.act-settle').forEach((b) => b.addEventListener('click', () => openSettleModal(b.dataset.id)));
   container.querySelectorAll('.act-quote').forEach((b) => b.addEventListener('click', () => openQuoteModal(b.dataset.sym, b.dataset.ck)));
+  manage.positions(container);
   container.querySelectorAll('.act-timeline').forEach((b) => b.addEventListener('click', () => openTimelineModal(b.dataset.id)));
 }
 
@@ -595,7 +610,7 @@ function renderPositions() {
 function openNewTradeModal(prefill = null) {
   const pools = (state.dashboard && state.dashboard.pools) || [];
   const pOpts = '<option value="">不指定池</option>' + pools.map((p) => `<option value="${esc(p.pool_id)}" ${p.pool_id === state.poolId ? 'selected' : ''}>${esc(p.name)}</option>`).join('');
-  const sym = prefill ? prefill.symbol : 'TEST';
+  const sym = prefill ? prefill.symbol : (state.accountId==='ACC_DEMO'?'TEST':'');
   const nt = prefill ? prefill.net_type : 'CREDIT';
   const pr = prefill ? prefill.price : '1.00';
   const sets = prefill ? prefill.sets : '2';
@@ -1003,10 +1018,11 @@ function bindCapitalForms() {
           parent_pool_id: fd.get('parent_pool_id') || null,
           initial_capital: fd.get('initial_capital') || '0',
           cash_buffer: fd.get('cash_buffer') || '0',
-          allocation_pct: fd.get('allocation_pct') || '1.0',
-          weekly_limit_pct: fd.get('weekly_limit_pct') || null,
+          allocation_pct: pctRatio(fd.get('allocation_pct')) || '1.0',
+          weekly_limit_pct: pctRatio(fd.get('weekly_limit_pct')),
           basis_mode: fd.get('basis_mode'),
-          max_single_trade_amount: fd.get('max_single_trade_amount') || null,
+          max_single_trade_amount: fd.get('cap_type') === 'pct' ? null : fd.get('max_single_trade_amount') || null,
+          max_single_trade_pct: fd.get('cap_type') === 'pct' ? pctRatio(fd.get('max_single_trade_amount')) : null,
         },
       });
       e.target.reset();
@@ -1017,7 +1033,9 @@ function bindCapitalForms() {
     }
   });
 
+  document.getElementById('formSizer').addEventListener('input', clearSizing);
   document.getElementById('formSizer').addEventListener('submit', async (e) => {
+    const request = ++sizingSeq;
     e.preventDefault();
     const fd = new FormData(e.target);
     const out = document.getElementById('sizerOutput');
@@ -1036,6 +1054,7 @@ function bindCapitalForms() {
           basis_mode_override: state.basisMode || null,
         },
       });
+      if (request !== sizingSeq) return;
       if (r.sizing_blocked) {
         out.innerHTML = `<div class="alert-item danger" style="margin-top:10px;"><strong>${esc(r.authority_label)}</strong><br/>${esc(r.block_reason)}</div>`;
         return;
@@ -1054,6 +1073,7 @@ function bindCapitalForms() {
         </div>
       `;
     } catch (err) {
+      if (request !== sizingSeq) return;
       out.innerHTML = `<div class="alert-item danger">${esc(err.message)}</div>`;
     }
   });

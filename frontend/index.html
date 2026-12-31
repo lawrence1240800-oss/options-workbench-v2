@@ -3,15 +3,16 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <title>Lawrence 期權策略工作台 V2.4.0</title>
+  <title>Lawrence 期權策略工作台 V2.4.1</title>
   <link rel="manifest" href="/static/manifest.webmanifest" />
-  <link rel="stylesheet" href="/static/styles.css?v=2.4.0" />
+  <link rel="stylesheet" href="/static/styles.css?v=2.4.1" />
+  <link rel="stylesheet" href="/static/manage241.css?v=2.4.1" />
 </head>
 <body class="simple-mode">
   <div class="app-shell">
     <!-- Top Safety & Mode Ribbon -->
     <div class="safety-ribbon">
-      <span>🛡️ <strong>Options Workbench <span class="js-app-version">V2.4.0</span></strong>｜僅供個人記錄、研究與模擬，絕不自動落真倉、不連券商下單｜私人登入＋多用戶獨立帳本隔離</span>
+      <span>🛡️ <strong>Options Workbench <span class="js-app-version">V2.4.1</span></strong>｜僅供個人記錄、研究與模擬，絕不自動落真倉、不連券商下單｜私人登入＋多用戶獨立帳本隔離</span>
       <div class="ribbon-toggles">
         <span id="v24SyncBadge" class="tag tag-neutral">DEMO · 訪客示範</span>
         <button id="btnToggleSimple" class="pill-btn active" type="button">簡易模式：開</button>
@@ -23,7 +24,7 @@
     <header class="top-header">
       <div class="brand-row">
         <div>
-          <h1 class="brand-title">Lawrence 期權策略工作台 <span class="badge-v2 js-app-version">V2.4.0</span></h1>
+          <h1 class="brand-title">Lawrence 期權策略工作台 <span class="badge-v2 js-app-version">V2.4.1</span></h1>
           <div id="clockBar" class="clock-bar">載入時區時間（紐約 ET / Las Vegas PT）…</div>
         </div>
         <div class="header-actions" style="flex-wrap:wrap;">
@@ -173,7 +174,7 @@
       <!-- Positions & Trade Log with Search / Filter / Sort -->
       <section id="positionsSection" class="card">
         <div class="card-head wrap-head">
-          <h3>持倉與交易日誌</h3>
+          <h3>持倉與交易日誌</h3><button type="button" class="btn btn-small wb-history" hidden>更正紀錄</button>
           <div class="filter-bar">
             <input id="fltSearch" type="search" placeholder="搜尋代號、策略、標籤…" />
             <select id="fltStatus">
@@ -196,7 +197,7 @@
 
     <!-- TAB 2: PRE-TRADE SAFETY CHECK, SIMULATOR & TAKE-PROFIT CALCULATOR -->
     <main id="tab-ordercheck" class="tab-panel">
-      <div class="sim-banner">🧪 <strong>落單前安全核對 &amp; 止賺計算機（<span class="js-app-version">V2.4.0</span>）</strong>｜嚴格分開「組合模擬股數」與「戶口已核實總股數」（絕不相加）、遵守 XSP 現金結算規格，任何輸入改動即刻清除舊結果重新計算。</div>
+      <div class="sim-banner">🧪 <strong>落單前安全核對 &amp; 止賺計算機（<span class="js-app-version">V2.4.1</span>）</strong>｜嚴格分開「組合模擬股數」與「戶口已核實總股數」（絕不相加）、遵守 XSP 現金結算規格，任何輸入改動即刻清除舊結果重新計算。</div>
       <div class="split-layout">
         <!-- Left: Input Card -->
         <section id="ocInputCard" class="card">
@@ -553,8 +554,8 @@
               <label><span>母池（僅共用模式）</span><select name="parent_pool_id" id="selParentPool"><option value="">無（獨立母池）</option></select></label>
               <label><span>本金 ($)</span><input name="initial_capital" type="number" step="100" value="10000" /></label>
               <label><span>固定現金緩衝 ($)</span><input name="cash_buffer" type="number" step="100" value="0" /></label>
-              <label><span>分配比例 (0–1)</span><input name="allocation_pct" type="number" step="0.05" value="1.0" /></label>
-              <label><span>每週新增上限比例 (選填)</span><input name="weekly_limit_pct" type="number" step="0.005" placeholder="例 0.125" /></label>
+              <label><span>分配比例（%）</span><input name="allocation_pct" type="number" min="0.0001" max="100" step="0.0001" value="100" required /></label>
+              <label><span>每週新增上限（%，選填）</span><input name="weekly_limit_pct" type="number" min="0.0001" max="100" step="0.0001" placeholder="例 12.5" /></label>
               <label><span>配置基數</span>
                 <select name="basis_mode">
                   <option value="FIXED">固定本金</option>
@@ -562,7 +563,8 @@
                   <option value="DYNAMIC">舊表動態</option>
                 </select>
               </label>
-              <label><span>單筆最大虧損額 $（選填）</span><input name="max_single_trade_amount" type="number" step="50" placeholder="選填" /></label>
+              <label><span>單筆最大虧損（選填）</span><input name="max_single_trade_amount" type="number" step="0.01" min="0.01" placeholder="不限" /></label>
+              <label><span>計算方式</span><select name="cap_type"><option value="usd">固定金額（USD）</option><option value="pct">分配額百分比（1 即 1%）</option></select></label>
               <div class="form-submit-cell"><button class="btn btn-primary" type="submit">建立資金池</button></div>
             </form>
           </details>
@@ -738,7 +740,7 @@
           <div id="restoreOutput"></div>
 
           <hr class="divider" />
-          <h4>V2.4.0 加密備份與安全雲端合併遷移（絕不覆蓋現有雲端帳本）</h4>
+          <h4>V2.4.1 加密備份與安全雲端合併遷移（絕不覆蓋現有雲端帳本）</h4>
           <div class="form-grid compact-grid">
             <label>
               <span>加密備份密碼（最少 8 字元，切勿分享）</span>
@@ -779,7 +781,7 @@
     </div>
   </div>
 
-  <!-- V2.4.0 Privacy Conceal & Safe Recovery Shield (zero sensitive data) -->
+  <!-- V2.4.1 Privacy Conceal & Safe Recovery Shield (zero sensitive data) -->
   <div id="v24PrivacyShield" class="privacy-shield hidden" role="dialog" aria-modal="true" aria-labelledby="v24ShieldTitle">
     <div class="privacy-shield-card">
       <div class="privacy-shield-eyebrow">🛡️ 私人畫面保護</div>
@@ -792,6 +794,6 @@
     </div>
   </div>
 
-  <script type="module" src="/static/js/app.js?v=2.4.0"></script>
+  <script type="module" src="/static/js/app.js?v=2.4.1"></script>
 </body>
 </html>

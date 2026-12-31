@@ -130,14 +130,14 @@ from .strategies import (
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 FRONTEND_DIR = PROJECT_ROOT / "frontend"
-APP_VERSION = "2.4.0"
+APP_VERSION = "2.4.1"
 WORKSPACE_COOKIE = "wb_workspace_id"
 CURRENT_WORKSPACE_ID: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("CURRENT_WORKSPACE_ID", default=None)
 CURRENT_AUTH_SESSION: contextvars.ContextVar[Optional[Dict[str, Any]]] = contextvars.ContextVar("CURRENT_AUTH_SESSION", default=None)
 _LEDGER_WRITE_LOCK = threading.RLock()
 
 app = FastAPI(
-    title="Lawrence 期權策略工作台 V2.4.0",
+    title="Lawrence 期權策略工作台 V2.4.1",
     version=APP_VERSION,
 )
 
@@ -612,7 +612,7 @@ def health():
     return {
         "status": "ok",
         "version": APP_VERSION,
-        "app": "Lawrence 期權策略工作台 V2.4.0",
+        "app": "Lawrence 期權策略工作台 V2.4.1",
         "times": format_dual_times(now),
         "today_ny": today_ny,
         "default_expiry_ny": default_future_expiry_ny(32, today_ny),
@@ -759,6 +759,8 @@ def api_dashboard(
         lv = snapshot if snapshot is not None else get_ledger_version(aconn, _current_owner_scope(), account_id)
         overview = get_account_capital_overview(conn, account_id,snapshot=snapshot)
         pools = overview["strategy_budgets"]
+        if pool_id and not any(p["pool_id"]==pool_id for p in pools):
+            pool_id = None
 
         # Period date filter for realized P&L
         today_ny = current_ny_date()
@@ -779,10 +781,7 @@ def api_dashboard(
             budget_formula = selected_pool["balance_formula"]
         else:
             # Sum top-level / leaf pools cleanly (only leaf pools if shared children exist, else independent pools)
-            parent_ids = {p["parent_pool_id"] for p in snapshot["pools"] if p["parent_pool_id"]} if snapshot is not None else {
-                r["parent_pool_id"]
-                for r in conn.execute("SELECT DISTINCT parent_pool_id FROM capital_pools WHERE account_id = ? AND parent_pool_id IS NOT NULL", (account_id,)).fetchall()
-            }
+            parent_ids = {p["parent_pool_id"] for p in pools if p["parent_pool_id"]}
             leaf_pools = [p for p in pools if p["pool_id"] not in parent_ids]
             if basis_mode:
                 leaf_pools = [get_pool_status(conn, p["pool_id"], basis_mode_override=basis_mode,snapshot=snapshot) for p in leaf_pools]
@@ -932,6 +931,7 @@ def api_dashboard(
 
 @app.post("/api/pools")
 def api_create_pool(req: PoolCreateReq):
+    _require_account_access(req.account_id, write=True)
     conn = _conn()
     if pg.ACTIVE.get() is not None: pg.ACTIVE.get().changed.add(req.account_id)
     try:
@@ -961,6 +961,7 @@ def api_create_pool(req: PoolCreateReq):
 
 @app.post("/api/pools/old-sheet-templates")
 def api_create_old_sheet_templates(req: OldSheetTemplateReq):
+    _require_account_access(req.account_id, write=True)
     conn = _conn()
     if pg.ACTIVE.get() is not None: pg.ACTIVE.get().changed.add(req.account_id)
     try:
@@ -3482,6 +3483,9 @@ def api_migration_merge(req: SafeMigrationReq):
 
 
 # ---------- Static Frontend Serving ----------
+
+from .manage241 import install as _install_manage241
+_install_manage241(app)
 
 if FRONTEND_DIR.exists():
     app.mount("/static", StaticFiles(directory=str(FRONTEND_DIR)), name="static")

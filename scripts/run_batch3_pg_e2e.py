@@ -41,7 +41,7 @@ import psycopg
 import uvicorn
 from playwright.async_api import async_playwright
 
-CHROME_PATH = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+CHROME_PATH = os.getenv("WB_TEST_CHROME", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
 OWNER_EMAIL = "owner.test@example.com"
 FRIEND_EMAIL = "friend.test@example.com"
 
@@ -256,7 +256,7 @@ async def run_suite() -> int:
 
                     # E2E-01: Verify health & generalized pg_adapter
                     health = await desk.evaluate("async () => (await fetch('/api/health')).json()")
-                    assert health["version"] == "2.4.0" and health["storage_backend"] == "postgres", health
+                    assert health["version"] == "2.4.1" and health["storage_backend"] == "postgres", health
                     assert health["private_auth_enabled"] is True and health["live_broker_execution"] is False
                     assert std_tx_calls["count"] >= 1, "Generalized _begin_standard_rls_tx was not called!"
                     ok("E2E-01", f"Health OK on real Postgres; generalized _begin_standard_rls_tx called {std_tx_calls['count']}x (0 begin_15e)")

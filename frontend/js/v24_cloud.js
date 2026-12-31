@@ -2,8 +2,8 @@
  * V2.4.0 Private Invite-Only Auth, Device Sessions, Cross-Device SSE Sync,
  * AI Assisted Entry（「協助記帳」&「核對代記」）, Encrypted Backup & Safe Cloud Migration.
  */
-import { api, closeModal, downloadTextFile, esc, fmtUsd, makeIdempotencyKey, openModal, setCsrfToken, showToast } from './api.js?v=2.4.0';
-import { clearOrderCheckSessionDraft } from './order_check.js?v=2.4.0';
+import { api, closeModal, downloadTextFile, esc, fmtUsd, makeIdempotencyKey, openModal, setCsrfToken, showToast } from './api.js?v=2.4.1';
+import { clearOrderCheckSessionDraft } from './order_check.js?v=2.4.1';
 
 const XSP_IC_SAMPLE_TEXT = [
   'XSP Iron Condor',

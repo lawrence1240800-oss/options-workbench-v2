@@ -403,7 +403,8 @@ def get_ledger_events_since(
             "version": int(r["version"]),
             "event_type": r["event_type"],
             "trade_id": r["trade_id"],
-            "summary": json.loads(r["summary_json"] or "{}"),
+            # Corrections carry private notes and both snapshots. Only history needs them.
+            "summary": {} if r["event_type"]=="WORKBENCH_EDIT_241" else json.loads(r["summary_json"] or "{}"),
             "updated_at": r["created_at"],
         }
         for r in rows

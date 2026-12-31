@@ -1,5 +1,5 @@
-import { api, esc, fmtUsd, openModal, pnlClass, showToast } from './api.js?v=2.4.0';
-import { renderPayoffChart } from './charts.js?v=2.4.0';
+import { api, esc, fmtUsd, openModal, pnlClass, showToast } from './api.js?v=2.4.1';
+import { renderPayoffChart } from './charts.js?v=2.4.1';
 
 let defaultExpiryNy = '2027-01-15';
 let defaultFarExpiryNy = '2028-01-21';

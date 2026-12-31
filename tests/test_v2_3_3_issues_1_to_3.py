@@ -72,6 +72,12 @@ class TestV233Issues1To3(unittest.TestCase):
 
     # ---- Issue 1: Trailing / mid-line / labelled per-leg symbols + exchange stop-words ----
     def test_issue_1_trailing_and_midline_symbols_blocked_and_control_passes(self) -> None:
+        # Keep this control case away from its fixed 2026-12-31 expiry.
+        from unittest.mock import patch
+        from datetime import datetime, timezone
+        clock = patch("backend.money.now_utc", return_value=datetime(2026, 12, 14, 18, tzinfo=timezone.utc))
+        clock.start()
+        self.addCleanup(clock.stop)
         # 1A: Exact repro — Symbol: NVDA / Symbol: QQQ at end of lines
         txt_label = (
             "NVDA Dec31\u201926 155/145 Bull Put\n"

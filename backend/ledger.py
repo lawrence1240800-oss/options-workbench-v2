@@ -141,6 +141,9 @@ def record_cash_entry(
     description: str = "",
 ) -> Dict[str, Any]:
     """Record non-trading cash flows (DEPOSIT, WITHDRAWAL, INTERNAL_TRANSFER, INTEREST, DIVIDEND)."""
+    if pool_id:
+        from .pools241 import pool as _check_active_pool
+        _check_active_pool(conn,account_id,pool_id)
     allowed = {"OPENING_CASH", "DEPOSIT", "WITHDRAWAL", "INTERNAL_TRANSFER", "INTEREST", "DIVIDEND"}
     et = entry_type.upper()
     if et not in allowed:
@@ -362,6 +365,9 @@ def open_trade(
     """Open a new trade (option single/multi-leg or stock) via an execution event.
     Reconstructs lots and cash ledger atomically using Decimal exact arithmetic.
     """
+    if pool_id:
+        from .pools241 import pool as _check_active_pool
+        _check_active_pool(conn,account_id,pool_id)
     acc = _inputs["account"] if _inputs is not None else conn.execute("SELECT * FROM accounts WHERE id = ?", (account_id,)).fetchone()
     if not acc:
         raise ValueError(f"Account not found: {account_id}")
@@ -1713,6 +1719,9 @@ def create_working_order(
     """Create a PREVIEW or WORKING order.
     PREVIEW does NOT reserve capital or weekly quota; WORKING reserves both until filled or cancelled.
     """
+    if pool_id:
+        from .pools241 import pool as _check_active_pool
+        _check_active_pool(conn,account_id,pool_id)
     st = status.upper()
     if st not in ("PREVIEW", "WORKING"):
         raise ValueError("Initial order status must be PREVIEW or WORKING")

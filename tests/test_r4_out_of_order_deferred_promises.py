@@ -611,6 +611,12 @@ async function runPathCalc() {{
 
 class TestR4OutOfOrderDeferredPromises(unittest.TestCase):
     def test_r4_both_paths_strict_out_of_order_delivery_and_zero_flash(self) -> None:
+        # Keep this control case away from its fixed 2026-12-31 expiry.
+        from unittest.mock import patch
+        from datetime import datetime, timezone
+        clock = patch("backend.money.now_utc", return_value=datetime(2026, 12, 14, 18, tzinfo=timezone.utc))
+        clock.start()
+        self.addCleanup(clock.stop)
         self.assertTrue(JSC_BIN.exists(), "macOS JavaScriptCore (jsc) not found")
         client = _ASGIHelper()
         ws = "qa_r4_deferred_v233"

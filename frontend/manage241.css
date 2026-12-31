@@ -1,0 +1,130 @@
+.wb-form[hidden],
+.wb-review[hidden],
+.wb-history[hidden] {
+  display: none !important;
+}
+.wb-form {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+.wb-panel {
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+}
+.wb-panel label {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  font-size: 14px;
+  color: #bed1e3;
+}
+.wb-panel input,
+.wb-panel select {
+  width: 100%;
+  min-width: 0;
+  font-size: 16px;
+}
+.wb-full {
+  grid-column: 1/-1;
+}
+.wb-note {
+  font-size: 13px;
+  color: #b3c7dc;
+  margin: 6px 0;
+  line-height: 1.6;
+}
+.wb-chip {
+  color: #65d7ff;
+  letter-spacing: 0.03em;
+  font-weight: 600;
+  margin-bottom: 12px;
+}
+.wb-panel details {
+  border-top: 1px solid #344563;
+  padding: 12px 0;
+}
+.wb-panel summary {
+  cursor: pointer;
+  color: #89daff;
+}
+.wb-panel h4 {
+  font-size: 14px;
+  margin: 6px 0 0;
+  color: #7cdfff;
+}
+.wb-panel .wb-actions,
+.pool-card .wb-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 10px;
+}
+.wb-diff {
+  border-radius: 10px;
+  background: #101c30;
+  padding: 10px;
+}
+.wb-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1fr;
+  gap: 8px;
+  padding: 12px 4px;
+  border-bottom: 1px solid #26364d;
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+}
+.wb-row span:nth-child(2),
+.wb-th {
+  color: #b1c4dd;
+}
+.wb-row b {
+  color: #7ce8cb;
+}
+.wb-panel .wb-error:not(:empty) {
+  background: #451e32;
+  color: #ffd0d9;
+  border-radius: 9px;
+  padding: 12px;
+  margin-top: 10px;
+}
+.wb-remove {
+  color: #ffadb7;
+  background: #401e30;
+  border: 1px solid #994761;
+}
+#wbVault {
+  margin: 14px 0 6px;
+}
+@media (max-width: 560px) {
+  .wb-form {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .wb-row {
+    font-size: 13px;
+  }
+  .wb-panel .btn,
+  .wb-history,
+  [data-wb] {
+    min-height: 44px;
+  }
+  .modal-dialog:has(.wb-panel) {
+    padding: 14px;
+    max-height: 92dvh;
+    min-width: 0;
+  }
+}
+
+.wb-panel .btn-primary {
+  background: var(--accent);
+  color: #041322;
+  border-color: var(--accent);
+}
+.btn[data-wb='pool'],
+.btn[data-wb='trade'],
+.btn.wb-history {
+  color: #65d7ff;
+  border-color: #387da3;
+}

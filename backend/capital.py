@@ -6,6 +6,7 @@ import uuid
 from decimal import Decimal, ROUND_FLOOR
 from typing import Any, Callable, Dict, List, Optional
 
+from . import pools241
 from .ledger import compute_book_cash, compute_unrealized_summary
 from .money import ZERO, current_ny_date, d, d_opt, format_utc, now_utc, ny_week_start_for_date, q2
 
@@ -37,6 +38,16 @@ def create_capital_pool(
     pool_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Create a capital pool with strict guardrails against duplicate principal allocation."""
+    if not getattr(conn, "raw", None) and isinstance(conn,sqlite3.Connection) and not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+    name=pools241.check_name(conn,account_id,name)
+    pools241.limits(max_single_trade_amount,max_single_trade_pct,weekly_limit_pct)
+    pools241.number(initial_capital)
+    pools241.number(cash_buffer)
+    pools241.number(allocation_pct,6,maximum=1)
+    if parent_pool_id:
+        if pools241.pool(conn,account_id,parent_pool_id)["parent_pool_id"]:
+            raise ValueError("不可建立多層共用子池")
     pm = pool_mode.upper()
     bm = basis_mode.upper()
     alloc_pct = d(allocation_pct)
@@ -57,11 +68,11 @@ def create_capital_pool(
         if pm != "SHARED":
             raise ValueError("子資金池必須設為 SHARED 共用模式")
         siblings = conn.execute(
-            "SELECT allocation_pct FROM capital_pools WHERE parent_pool_id = ?",
+            "SELECT allocation_pct, template_code FROM capital_pools WHERE parent_pool_id = ?",
             (parent_pool_id,),
         ).fetchall()
-        existing_pct = sum((d(s["allocation_pct"]) for s in siblings), ZERO)
-        if existing_pct + alloc_pct > Decimal("1.00001"):
+        existing_pct = sum((d(s["allocation_pct"]) for s in siblings if pools241.active(s)), ZERO)
+        if existing_pct + alloc_pct > Decimal("1.0"):
             raise ValueError(
                 f"重複分池阻止：母池「{parent['name']}」現已分配 {q2(existing_pct * 100)}%，"
                 f"再分配 {q2(alloc_pct * 100)}% 將超過母池 100% 可分額！不可為同一筆本金建立兩個副本。"
@@ -73,13 +84,12 @@ def create_capital_pool(
         # Also guard against creating duplicate SHARED top-level pools claiming >100% of same account principal if pool_mode == SHARED without parent
         if pm == "SHARED":
             existing_shared = conn.execute(
-                "SELECT id, name, allocation_pct FROM capital_pools WHERE account_id = ? AND pool_mode = 'SHARED' AND parent_pool_id IS NULL",
+                "SELECT id, name, allocation_pct, template_code FROM capital_pools WHERE account_id = ? AND pool_mode = 'SHARED' AND parent_pool_id IS NULL",
                 (account_id,),
             ).fetchall()
-            # If this is a parent container with allocation_pct == 1.0, check if another parent container already exists with same name
-            if existing_shared and alloc_pct < Decimal("1.0"):
-                used_pct = sum((d(r["allocation_pct"]) for r in existing_shared), ZERO)
-                if used_pct + alloc_pct > Decimal("1.00001"):
+            if existing_shared:
+                used_pct = sum((d(r["allocation_pct"]) for r in existing_shared if pools241.active(r)), ZERO)
+                if used_pct + alloc_pct > Decimal("1.0"):
                     raise ValueError(
                         f"重複分池阻止：共用資金池累計比例 {q2((used_pct + alloc_pct) * 100)}% 超過 100%！"
                     )
@@ -618,6 +628,9 @@ def get_pool_status(
         "account_id": pool["account_id"],
         "name": pool["name"],
         "template_code": pool["template_code"],
+        "parent_pool_id": pool["parent_pool_id"],
+        "effective_cap": pools241.cap(pool,allocated_amount),
+        "cap_pct": pool["max_single_trade_pct"],
         "pool_mode": pool["pool_mode"],
         "basis_mode": bm,
         "is_demo_template": bool(pool["is_demo_template"]),
@@ -673,6 +686,8 @@ def size_position(
     if not pool:
         raise ValueError(f"Pool not found: {pool_id}")
     acc = conn.execute("SELECT * FROM accounts WHERE id = ?", (pool["account_id"],)).fetchone()
+    if not pools241.active(pool):
+        raise ValueError("資金池已停用")
     status = get_pool_status(conn, pool_id, as_of_ny_date=as_of_ny_date, basis_mode_override=basis_mode_override)
 
     has_broker_metrics = acc["broker_available_funds"] is not None or acc["broker_buying_power"] is not None
@@ -739,7 +754,7 @@ def size_position(
     if pool["max_single_trade_amount"] is not None:
         max_single_loss = d(pool["max_single_trade_amount"])
     if pool["max_single_trade_pct"] is not None:
-        pct_amt = q2(d(status["distributable_after_buffer"]) * d(pool["max_single_trade_pct"]))
+        pct_amt = q2(d(status["allocated_amount"]) * d(pool["max_single_trade_pct"]))
         max_single_loss = min(max_single_loss, pct_amt) if max_single_loss is not None else pct_amt
 
     if max_single_loss is not None and wl_ps > ZERO:
@@ -826,7 +841,8 @@ def get_account_capital_overview(conn: sqlite3.Connection, account_id: str, as_o
     acc = snapshot["acc"] if snapshot is not None else conn.execute("SELECT * FROM accounts WHERE id = ?", (account_id,)).fetchone()
     if not acc:
         raise ValueError(f"Account not found: {account_id}")
-    pools = snapshot["pools"] if snapshot is not None else conn.execute("SELECT id FROM capital_pools WHERE account_id = ? ORDER BY created_at ASC", (account_id,)).fetchall()
+    pools = snapshot["pools"] if snapshot is not None else conn.execute("SELECT * FROM capital_pools WHERE account_id = ? ORDER BY created_at ASC", (account_id,)).fetchall()
+    pools=[p for p in pools if pools241.active(p)]
     pool_statuses = [get_pool_status(conn, p["id"], as_of_ny_date=as_of_ny_date,snapshot=snapshot) for p in pools]
     book_cash = compute_book_cash(conn, account_id,snapshot=snapshot)
 

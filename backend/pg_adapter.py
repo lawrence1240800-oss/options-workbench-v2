@@ -266,7 +266,8 @@ def dashboard_snapshot(unit, account_id):
              FROM contract_legs l WHERE (l.owner_user_id,l.trade_id)=(t.owner_user_id,t.id)) AS qa_legs,
             (SELECT jsonb_agg(to_jsonb(l)-'owner_user_id'-'rowid' ORDER BY l.rowid)
              FROM lots l WHERE (l.owner_user_id,l.trade_id)=(t.owner_user_id,t.id)) AS qa_lots,
-            (SELECT jsonb_agg(jsonb_build_object('net_type',e.net_type,'price',e.price)
+            (SELECT jsonb_agg(jsonb_build_object('net_type',e.net_type,'price',e.price,
+                'net_cash_includes_fees',e.net_cash_includes_fees)
                 ORDER BY e.executed_at_utc,e.rowid)
              FROM executions e WHERE (e.owner_user_id,e.trade_id)=(t.owner_user_id,t.id)
                AND e.account_id=t.account_id AND e.is_void=0) AS qa_execs,

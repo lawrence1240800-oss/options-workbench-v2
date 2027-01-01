@@ -130,14 +130,14 @@ from .strategies import (
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 FRONTEND_DIR = PROJECT_ROOT / "frontend"
-APP_VERSION = "2.4.1"
+APP_VERSION = "2.4.2"
 WORKSPACE_COOKIE = "wb_workspace_id"
 CURRENT_WORKSPACE_ID: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("CURRENT_WORKSPACE_ID", default=None)
 CURRENT_AUTH_SESSION: contextvars.ContextVar[Optional[Dict[str, Any]]] = contextvars.ContextVar("CURRENT_AUTH_SESSION", default=None)
 _LEDGER_WRITE_LOCK = threading.RLock()
 
 app = FastAPI(
-    title="Lawrence 期權策略工作台 V2.4.1",
+    title="Lawrence 期權策略工作台 V2.4.2",
     version=APP_VERSION,
 )
 
@@ -612,7 +612,7 @@ def health():
     return {
         "status": "ok",
         "version": APP_VERSION,
-        "app": "Lawrence 期權策略工作台 V2.4.1",
+        "app": "Lawrence 期權策略工作台 V2.4.2",
         "times": format_dual_times(now),
         "today_ny": today_ny,
         "default_expiry_ny": default_future_expiry_ny(32, today_ny),
@@ -858,6 +858,11 @@ def api_dashboard(
                     "direction_badge": "收錢 CREDIT" if open_net_type == "CREDIT" else ("畀錢 DEBIT" if open_net_type == "DEBIT" else "平手"),
                     "open_price": open_price,
                     "remaining_sets": str(rem_qty),
+                    "remaining_open_fee": str(q2(sum((d(l["unallocated_fee"]) for l in open_lots), ZERO))),
+                    "remaining_entry": open_lots[0]["open_price"] if len(open_lots) == 1 else None,
+                    "open_price_includes_fees": any(bool(e["net_cash_includes_fees"]) for e in execs),
+                    "lot_multiplier": open_lots[0]["multiplier"] if len(open_lots) == 1 else None,
+                    "lot_side": open_lots[0]["side"] if len(open_lots) == 1 else None,
                     "primary_expiry": primary_exp,
                     "reserve_amount": str(q2(res_info["reserve_amount"])),
                     "worst_loss_with_fees": str(q2(res_info["worst_loss_with_fees"])) if res_info.get("worst_loss_with_fees") is not None else None,

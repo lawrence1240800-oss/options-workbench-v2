@@ -1,4 +1,4 @@
-import { api, esc, openModal, closeModal, showToast, fmtUsd } from './api.js?v=2.4.1';
+import { api, esc, openModal, closeModal, showToast, fmtUsd } from './api.js?v=2.4.2';
 
 const $ = (s) => document.querySelector(s);
 const labels = {

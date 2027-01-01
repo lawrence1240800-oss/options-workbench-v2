@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""One-Click Real iPhone Acceptance Launcher for the FULL Options Workbench V2.4.1 App.
+"""One-Click Real iPhone Acceptance Launcher for the FULL Options Workbench V2.4.2 App.
 
 Key guarantees:
 - Runs the REAL latest main project (`backend.main:app` + full `frontend/` with ADR-008
@@ -175,7 +175,7 @@ def make_mac_helper_app(local_app_url: str, public_url: str, auth_cloud_mod):
     def index():
         html = f"""<!doctype html>
 <html lang="zh-HK"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Options Workbench V2.4.1 · 真機驗收控制台（只限 Mac）</title>
+<title>Options Workbench V2.4.2 · 真機驗收控制台（只限 Mac）</title>
 <style>
 body{{font:15px/1.6 -apple-system,BlinkMacSystemFont,sans-serif;background:#0b111e;color:#e5eef8;max-width:740px;margin:24px auto;padding:0 16px}}
 .card{{background:#131c2e;border:1px solid #26354d;border-radius:14px;padding:18px;margin-bottom:16px}}
@@ -184,13 +184,13 @@ code{{display:block;background:#09101d;border:1px solid #2d4669;padding:10px;bor
 a.btn{{display:inline-block;background:#0284c7;color:#fff;padding:10px 16px;border-radius:10px;text-decoration:none;font-weight:700;margin-top:8px}}
 ol li{{margin-bottom:8px}}
 </style></head><body>
-<h1>📱 Options Workbench V2.4.1 真機驗收控制台</h1>
+<h1>📱 Options Workbench V2.4.2 真機驗收控制台</h1>
 <div class="card">
   <strong>1. iPhone Safari（請關閉 Wi-Fi 用流動數據）打開此臨時 HTTPS 網址：</strong>
   <code>{public_url}</code>
   <p style="color:#94a3b8;font-size:13px;">※ 僅用模擬帳本與本機臨時 PostgreSQL 16（24 表強制 RLS）；不連正式站、不發真電郵、切勿分享此網址。</p>
   <strong>Mac 桌面請同時打開本機網址：</strong>
-  <a class="btn" href="{local_app_url}" target="_blank">喺 Mac 打開 V2.4.1 桌面工作台</a>
+  <a class="btn" href="{local_app_url}" target="_blank">喺 Mac 打開 V2.4.2 桌面工作台</a>
 </div>
 <div class="card">
   <strong>2. 本機模擬一次性驗證碼（只在 Mac 顯示，每 1.5 秒自動刷新；每組有效 5 分鐘）：</strong>
@@ -285,11 +285,11 @@ async def main() -> int:
         # Local preflight check against REAL main app + REAL Postgres
         async with httpx.AsyncClient(base_url=local_url, trust_env=False, timeout=8) as c:
             h = (await c.get("/api/health")).raise_for_status().json()
-            assert h["version"] == "2.4.1" and h["storage_backend"] == "postgres" and h["private_auth_enabled"]
+            assert h["version"] == "2.4.2" and h["storage_backend"] == "postgres" and h["private_auth_enabled"]
             html = (await c.get("/")).raise_for_status().text
             assert 'id="v24PrivacyShield"' in html and 'id="btnV24ShieldRetry"' in html
             assert (await c.get("/api/dashboard?account_id=ACC_LIVE")).status_code == 401
-        print("IPHONE_V24_LOCAL_READY • 主程式 V2.4.1 + ADR-008 私隱遮罩 + 本機 PostgreSQL 16 (24 表強制 RLS) 預檢通過", flush=True)
+        print("IPHONE_V24_LOCAL_READY • 主程式 V2.4.2 + ADR-008 私隱遮罩 + 本機 PostgreSQL 16 (24 表強制 RLS) 預檢通過", flush=True)
 
         if self_test or not sys.stdin.isatty():
             app_server.should_exit = True

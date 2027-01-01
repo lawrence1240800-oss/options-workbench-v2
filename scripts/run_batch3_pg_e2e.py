@@ -256,7 +256,7 @@ async def run_suite() -> int:
 
                     # E2E-01: Verify health & generalized pg_adapter
                     health = await desk.evaluate("async () => (await fetch('/api/health')).json()")
-                    assert health["version"] == "2.4.1" and health["storage_backend"] == "postgres", health
+                    assert health["version"] == "2.4.2" and health["storage_backend"] == "postgres", health
                     assert health["private_auth_enabled"] is True and health["live_broker_execution"] is False
                     assert std_tx_calls["count"] >= 1, "Generalized _begin_standard_rls_tx was not called!"
                     ok("E2E-01", f"Health OK on real Postgres; generalized _begin_standard_rls_tx called {std_tx_calls['count']}x (0 begin_15e)")
@@ -342,7 +342,7 @@ async def run_suite() -> int:
                     ok("E2E-04", "Idempotent replay returned cached receipt; cross-device duplicate open blocked with 409 (never 8 sets)")
 
                     # E2E-05: Simulated iPhone partial close 1 set via UI -> Desktop syncs to 3 sets!
-                    await phone.locator("#positionsContainer button", has_text="平倉").first.click()
+                    await phone.locator("#positionsContainer button.act-close", has_text="平倉").first.click()
                     await phone.wait_for_selector("#frmCloseTrade:visible")
                     await phone.fill("#frmCloseTrade input[name='close_qty']", "1")
                     await phone.fill("#frmCloseTrade input[name='close_price']", "0.70")

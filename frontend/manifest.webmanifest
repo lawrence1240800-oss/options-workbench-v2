@@ -1,9 +1,9 @@
 {
-  "name": "Lawrence 期權策略工作台 V2.4.1",
-  "short_name": "期權工作台 V2.4.1",
+  "name": "Lawrence 期權策略工作台 V2.4.2",
+  "short_name": "期權工作台 V2.4.2",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#0b111e",
-  "theme_color": "#0b111e",
+  "background_color": "#191e23",
+  "theme_color": "#191e23",
   "lang": "zh-HK"
 }

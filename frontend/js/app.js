@@ -1,7 +1,8 @@
-import { setupManage, pctRatio } from './manage241.js?v=2.4.1';
-import { invalidateRequests, api, closeModal, downloadTextFile, esc, fmtUsd, makeIdempotencyKey, openModal, pnlClass, setCsrfToken, showToast } from './api.js?v=2.4.1';
-import { clearOrderCheckSessionDraft, clearOrderCheckVerification, getDefaultExpiryNy, initOrderCheck, loadStrategyIntoOrderCheck, runOrderCheck } from './order_check.js?v=2.4.1';
-import { clearPrivacyShield, invalidatePrivatePreview, bindV24CloudUi, noteLocalCommitVersion, startSyncStream, stopSyncStream, updateAuthHeaderUi } from './v24_cloud.js?v=2.4.1';
+import { displayQuotes, todayNY, progressMarkup, modelFor, showEstimate, spreadWidth, units } from './profit242.js?v=2.4.2';
+import { setupManage, pctRatio } from './manage241.js?v=2.4.2';
+import { invalidateRequests, api, closeModal, downloadTextFile, esc, fmtUsd, makeIdempotencyKey, openModal, pnlClass, setCsrfToken, showToast } from './api.js?v=2.4.2';
+import { clearOrderCheckSessionDraft, clearOrderCheckVerification, getDefaultExpiryNy, initOrderCheck, loadStrategyIntoOrderCheck, runOrderCheck } from './order_check.js?v=2.4.2';
+import { clearPrivacyShield, invalidatePrivatePreview, bindV24CloudUi, noteLocalCommitVersion, startSyncStream, stopSyncStream, updateAuthHeaderUi } from './v24_cloud.js?v=2.4.2';
 
 const LOCAL_AUTOSAVE_KEY = 'wb_local_autosave_v2_1';
 
@@ -66,6 +67,8 @@ async function loadAuthStatus(startup = null) {
 
 async function bootstrap() {
   initDefaultUiPreferences();
+  document.addEventListener('visibilitychange', checkQuoteAge);
+  setInterval(checkQuoteAge, 15000);
   bindNavigation();
   bindGlobalControls();
   bindCapitalForms();
@@ -170,11 +173,11 @@ function bindNavigation() {
   });
   document.getElementById('qaManagePos')?.addEventListener('click', () => {
     switchTab('dashboard');
-    document.getElementById('positionsSection')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    document.getElementById('positionsSection')?.scrollIntoView({ behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth', block: 'start' });
   });
   document.getElementById('qaTakeProfit')?.addEventListener('click', () => {
     switchTab('ordercheck');
-    document.getElementById('tpCalculatorBox')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    document.getElementById('tpCalculatorBox')?.scrollIntoView({ behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth', block: 'start' });
   });
   document.getElementById('qaPickStrategy')?.addEventListener('click', () => switchTab('strategies'));
 
@@ -182,22 +185,22 @@ function bindNavigation() {
   document.querySelectorAll('.mbn-item').forEach((btn) => {
     btn.addEventListener('click', () => {
       const target = btn.dataset.mbn;
-      document.querySelectorAll('.mbn-item').forEach((b) => b.classList.toggle('active', b === btn));
       if (target === 'dashboard') {
         switchTab('dashboard');
-        window.scrollTo({ top: 0, behavior: 'smooth' });
+        window.scrollTo({ top: 0, behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' });
       } else if (target === 'positions') {
         switchTab('dashboard');
-        document.getElementById('positionsSection')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        document.getElementById('positionsSection')?.scrollIntoView({ behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth', block: 'start' });
       } else if (target === 'ordercheck') {
         switchTab('ordercheck');
-        window.scrollTo({ top: 0, behavior: 'smooth' });
+        window.scrollTo({ top: 0, behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' });
       } else if (target === 'takeprofit') {
         switchTab('ordercheck');
-        document.getElementById('tpCalculatorBox')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        document.getElementById('tpCalculatorBox')?.scrollIntoView({ behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth', block: 'start' });
       } else if (target === 'more') {
         openMoreMenuModal();
       }
+      document.querySelectorAll('.mbn-item').forEach(b => b.classList.toggle('active',b === btn));
     });
   });
 
@@ -222,7 +225,7 @@ function bindNavigation() {
 }
 
 function openMoreMenuModal() {
-  const ver = state.health?.version || '2.4.1';
+  const ver = state.health?.version || '2.4.2';
   openModal(`更多功能（V${ver}）`, `
     <div style="display:flex;flex-direction:column;gap:10px;">
       <button type="button" class="btn btn-secondary" data-go-tab="strategies">📚 策略選擇庫（S01–S14 &amp; 課堂規則）</button>
@@ -235,7 +238,7 @@ function openMoreMenuModal() {
     b.addEventListener('click', () => {
       closeModal();
       switchTab(b.dataset.goTab);
-      window.scrollTo({ top: 0, behavior: 'smooth' });
+      window.scrollTo({ top: 0, behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' });
     });
   });
 }
@@ -245,8 +248,7 @@ function switchTab(tabId) {
   document.querySelectorAll('.tab-panel').forEach((p) => p.classList.toggle('active', p.id === `tab-${tabId}`));
   if (tabId === 'dashboard' || tabId === 'ordercheck') {
     document.querySelectorAll('.mbn-item').forEach((b) => {
-      if (b.dataset.mbn === tabId) b.classList.add('active');
-      else if (b.dataset.mbn !== 'positions' && b.dataset.mbn !== 'takeprofit') b.classList.remove('active');
+      b.classList.toggle('active', b.dataset.mbn === tabId);
     });
   }
   if (tabId === 'calendar') refreshCalendarAndReview();
@@ -309,13 +311,13 @@ async function refreshHealth(startup = null) {
     for(const id of ['btnManualBackup','btnPreviewRestore','btnCommitRestore','restoreJsonText'])document.getElementById(id)?.classList.add('hidden');
     document.getElementById('restoreOutput').textContent='私人帳本只接受下方預覽及非破壞合併。';
   }
-  const ver = h.version || '2.4.1';
+  const ver = h.version || '2.4.2';
   document.title = `Lawrence 期權策略工作台 V${ver}`;
   document.querySelectorAll('.js-app-version').forEach((el) => {
     el.textContent = `V${ver}`;
   });
   document.getElementById('clockBar').textContent =
-    `紐約時間：${h.times.ny} ｜ Las Vegas：${h.times.las_vegas} ｜ V${ver}（多用戶空間隔離｜無自動下單）`;
+    `更新時間　紐約 ${h.times.ny.slice(5,16)}　拉斯維加斯 ${h.times.las_vegas.slice(5,16)}`;
 }
 
 async function loadSecurityStatus(startup = null) {
@@ -449,12 +451,18 @@ async function refreshDashboard(startup = null) {
   realEl.textContent = fmtUsd(d.kpis.realized_net_pnl.value, true);
   realEl.className = `kpi-value mono ${pnlClass(d.kpis.realized_net_pnl.value)}`;
 
-  const unEl = document.getElementById('kpiUnrealized');
-  unEl.textContent = fmtUsd(d.kpis.unrealized_pnl.value, true);
-  unEl.className = `kpi-value mono ${pnlClass(d.kpis.unrealized_pnl.value)}`;
-  document.getElementById('kpiUnrealizedSub').textContent = d.kpis.unrealized_pnl.missing_count > 0
-    ? `⚠️ 已知小計（欠／過期報價 ${d.kpis.unrealized_pnl.missing_count} 筆，絕不填 0）`
-    : '所有持倉皆有有效報價';
+  const snapshot = displayQuotes(d);
+  renderUnrealized(snapshot);
+  // Duplicate sync events should not throw away an in-progress estimate.
+  const preview = document.querySelector('#modalBackdrop:not(.hidden) .tp-estimate');
+  if (preview) {
+    const row = d.trades.find(tr => tr.id === preview.dataset.trade);
+    const latest = row && modelFor(row, snapshot);
+    if (!latest || latest.days < 0 || latest.basis !== preview.dataset.basis) {
+      closeModal();
+      showToast('持倉已更新，請按最新資料重新試算。');
+    }
+  }
 
   // Render 3 Separated Financial Concepts
   const sp = d.selected_pool;
@@ -501,9 +509,34 @@ async function refreshDashboard(startup = null) {
   positions.dataset.version=String(d.ledger_version);
 }
 
+let quoteDeadline = Infinity, quoteDay = '';
+function renderUnrealized(q) {
+  quoteDeadline = q.nextCheck;
+  quoteDay = q.today;
+  const el = document.getElementById('kpiUnrealized');
+  el.textContent = q.value == null ? '—' : fmtUsd(q.value, true);
+  el.className = `kpi-value mono ${pnlClass(q.value)}`;
+  document.getElementById('kpiUnrealizedSub').textContent = q.formula;
+}
+
+function checkQuoteAge() {
+  if (document.hidden || !state.dashboard || document.body.classList.contains('wb-privacy-concealed')) return;
+  const stamp = document.querySelector('#tpAssumption[data-until]');
+  if (stamp && Number(stamp.dataset.until) <= Date.now()) {
+    stamp.textContent = '原報價已過期，下方只保留假設價格。';
+    stamp.className = 'tag-warn';
+    delete stamp.dataset.until;
+  }
+  if (Date.now() < quoteDeadline && todayNY(Date.now()) === quoteDay) return;
+  renderUnrealized(displayQuotes(state.dashboard));
+  renderPositions();
+  if (document.querySelector('#modalBody .quote-details') &&
+      !document.getElementById('modalBackdrop').classList.contains('hidden')) showKpiFormulaModal('unrealized_pnl');
+}
+
 function showKpiFormulaModal(key) {
   if (!state.dashboard) return;
-  const kpi = state.dashboard.kpis[key];
+  const kpi = key === 'unrealized_pnl' ? displayQuotes(state.dashboard) : state.dashboard.kpis[key];
   const titles = {
     used_budget: '已用預算｜公式與明細',
     available_budget: '可分配餘額｜公式與明細',
@@ -512,7 +545,7 @@ function showKpiFormulaModal(key) {
   };
   let extra = '';
   if (key === 'unrealized_pnl' && kpi.items) {
-    extra = `<table class="data-table"><thead><tr><th>標的</th><th>餘量</th><th>狀態／報價</th><th>未實現淨盈虧</th></tr></thead><tbody>` +
+    extra = `<table class="data-table quote-details"><thead><tr><th>標的</th><th>餘量</th><th>狀態／報價</th><th>未實現淨盈虧</th></tr></thead><tbody>` +
       kpi.items.map((it) => `<tr>
         <td>${esc(it.symbol)}</td>
         <td class="mono">${esc(it.remaining_qty)}</td>
@@ -525,7 +558,7 @@ function showKpiFormulaModal(key) {
       <p><strong>餘額公式：</strong>${esc(sp.balance_formula)}</p>
       ${sp.fixed_mode_realized_note ? `<p class="muted-note">${esc(sp.fixed_mode_realized_note)}</p>` : ''}`;
   }
-  openModal(titles[key] || '指標明細', `<div class="pos-card"><p class="mono" style="font-size:20px;font-weight:800;">${fmtUsd(kpi.value, key.includes('pnl'))}</p><p>${esc(kpi.formula)}</p></div>${extra}`);
+  openModal(titles[key] || '指標明細', `<div class="pos-card"><p class="mono" style="font-size:20px;font-weight:800;">${kpi.value == null ? '—' : fmtUsd(kpi.value, key.includes('pnl'))}</p><p>${esc(kpi.formula)}</p></div>${extra}`);
 }
 
 function renderPositions() {
@@ -546,6 +579,10 @@ function renderPositions() {
 
   if (sortBy === 'PNL_DESC') list.sort((a, b) => Number(b.realized_net_pnl) - Number(a.realized_net_pnl));
   if (sortBy === 'PNL_ASC') list.sort((a, b) => Number(a.realized_net_pnl) - Number(b.realized_net_pnl));
+  if (sortBy === 'EXPIRY') {
+    const rank = t => Number(t.remaining_sets)>0 && t.primary_expiry ? t.primary_expiry : '9999-12-31';
+    list.sort((a,b) => rank(a).localeCompare(rank(b)));
+  }
   if (sortBy === 'SYMBOL') list.sort((a, b) => a.symbol.localeCompare(b.symbol));
 
   const container = document.getElementById('positionsContainer');
@@ -554,7 +591,11 @@ function renderPositions() {
     return;
   }
 
+  const quotes = displayQuotes(state.dashboard);
   container.innerHTML = list.map((t) => {
+    const m = modelFor(t,quotes), lots = quotes.byTrade.get(t.id) || [];
+    const known = lots.length && lots.every(lot => lot.status === 'VALID');
+    const unreal = known ? lots.reduce((v, lot) => v + Math.round(Number(lot.unrealized_net_pnl)*100), 0)/100 : null;
     const isOpen = Number(t.remaining_sets) > 0;
     const dirTag = t.net_type === 'CREDIT'
       ? `<span class="tag tag-credit">↓ 收錢 CREDIT</span>`
@@ -564,10 +605,10 @@ function renderPositions() {
       : `<span class="tag tag-neutral">${esc(t.status)}</span>`;
     const legsText = (t.legs || []).map((l) => l.asset_class === 'STOCK'
       ? `${l.side} ${l.ratio}股 @${l.strike}`
-      : `${l.open_action} ${l.strike}${l.right[0]} ${l.expiry || ''}`).join(' ／ ');
+      : `${l.open_action} ${l.strike}${l.right[0]}${m ? '' : ' ' + (l.expiry || '')}`).join(' ／ ');
 
     return `
-      <article class="pos-card">
+      <article class="pos-card" data-position="${esc(t.id)}">
         <div class="pos-top">
           <div class="pos-title-group">
             <span class="pos-symbol">${esc(t.symbol)}</span>
@@ -576,31 +617,36 @@ function renderPositions() {
             <span class="tag tag-neutral">${esc(t.strategy_code)}｜${esc(t.strategy_name)}</span>
             ${t.needs_reconciliation ? '<span class="tag tag-danger">⚠️ 待核對</span>' : ''}
           </div>
-          <span class="muted-note mono">開倉日 ${esc(t.opened_times.trade_date_ny || '')}</span>
+          <span class="muted-note">${m ? `<b>到期 ${esc(t.primary_expiry)}</b>　` : ''}開倉 ${esc(t.opened_times.trade_date_ny || '')}</span>
         </div>
         <div class="muted-note" style="margin-top:4px;">${esc(legsText)}｜${t.settlement_style === 'CASH_EUROPEAN' ? '歐式現金結算' : '美式實物交收'}</div>
+        ${progressMarkup(m)}
         <div class="pos-metrics">
           <div><div class="pos-metric-label">開倉淨價</div><div class="pos-metric-val mono">$${esc(t.open_price)}</div></div>
           <div><div class="pos-metric-label">保守預留</div><div class="pos-metric-val mono">${fmtUsd(t.reserve_amount)}</div></div>
           <div><div class="pos-metric-label">已實現淨盈虧</div><div class="pos-metric-val mono ${pnlClass(t.realized_net_pnl)}">${fmtUsd(t.realized_net_pnl, true)}</div></div>
-          <div><div class="pos-metric-label">未實現估算</div><div class="pos-metric-val mono ${pnlClass(t.unrealized_net_pnl)}">${isOpen ? (t.unrealized_net_pnl !== null ? fmtUsd(t.unrealized_net_pnl, true) : '欠報價') : '—'}</div></div>
+          <div><div class="pos-metric-label">未實現估算</div><div class="pos-metric-val mono ${pnlClass(unreal)}">${isOpen ? (known ? fmtUsd(unreal, true) : esc(lots.find(l => l.status !== 'VALID')?.note || '待報價')) : '—'}</div></div>
           <div><div class="pos-metric-label">最壞虧損（連開倉費）</div><div class="pos-metric-val mono">${t.worst_loss_with_fees !== null ? fmtUsd(t.worst_loss_with_fees) : '須核對券商'}</div></div>
         </div>
         <div class="pos-actions">
           ${isOpen ? `<button class="btn btn-primary btn-small act-close" data-id="${esc(t.id)}" type="button">部分／全部平倉</button>` : ''}
           ${isOpen ? `<button class="btn btn-secondary btn-small act-roll" data-id="${esc(t.id)}" type="button">Roll 換倉</button>` : ''}
           ${isOpen ? `<button class="btn btn-secondary btn-small act-settle" data-id="${esc(t.id)}" type="button">到期／指派／交貨</button>` : ''}
-          ${isOpen ? `<button class="btn btn-small act-quote" data-id="${esc(t.id)}" data-sym="${esc(t.symbol)}" data-ck="${esc(t.contract_key)}" type="button">更新報價</button>` : ''}
+          ${isOpen && !m ? `<button class="btn btn-small act-quote" data-id="${esc(t.id)}" type="button">更新報價</button>` : ''}
           <button class="btn btn-outline btn-small act-timeline" data-id="${esc(t.id)}" type="button">時間線與覆盤</button>
         </div>
       </article>
     `;
   }).join('');
 
+  container.querySelectorAll('.act-estimate').forEach(b => b.addEventListener('click', () => {
+    const tr = state.dashboard?.trades.find(t => t.id === b.closest('[data-position]').dataset.position);
+    if (tr) showEstimate(modelFor(tr,displayQuotes(state.dashboard)));
+  }));
   container.querySelectorAll('.act-close').forEach((b) => b.addEventListener('click', () => openCloseModal(b.dataset.id)));
   container.querySelectorAll('.act-roll').forEach((b) => b.addEventListener('click', () => openRollModal(b.dataset.id)));
   container.querySelectorAll('.act-settle').forEach((b) => b.addEventListener('click', () => openSettleModal(b.dataset.id)));
-  container.querySelectorAll('.act-quote').forEach((b) => b.addEventListener('click', () => openQuoteModal(b.dataset.sym, b.dataset.ck)));
+  container.querySelectorAll('.act-quote').forEach((b) => b.addEventListener('click', () => openQuoteModal(b.closest('[data-position]').dataset.position)));
   manage.positions(container);
   container.querySelectorAll('.act-timeline').forEach((b) => b.addEventListener('click', () => openTimelineModal(b.dataset.id)));
 }
@@ -687,8 +733,8 @@ function openCloseModal(tradeId) {
   openModal(`部分／全部平倉：${tr.symbol}（現餘 ${tr.remaining_sets} 組）`, `
     <form id="frmCloseTrade" class="form-grid">
       <label><span>平倉組數</span><input name="close_qty" type="number" min="1" max="${esc(tr.remaining_sets)}" step="1" value="1" required /></label>
-      <label><span>平倉淨價 ($)</span><input name="close_price" type="number" step="0.01" value="0.40" required /></label>
-      <label><span>平倉費用 ($)</span><input name="total_fees" type="number" step="0.01" value="1.00" /></label>
+      <label><span>平倉淨價 ($)</span><input name="close_price" type="number" min="0" step="0.0001" placeholder="按實際成交填寫" required /></label>
+      <label><span>平倉費用 ($)</span><input name="total_fees" type="number" min="0" step="0.01" required placeholder="無費用請填 0" /></label>
       <label><span>成交時間 (ISO，留空即現時)</span><input name="executed_at" placeholder="2026-10-07T11:15:00-04:00" /></label>
       <label><span>配對方式</span>
         <select name="match_method">
@@ -720,6 +766,7 @@ function openCloseModal(tradeId) {
   document.getElementById('frmCloseTrade').addEventListener('input',invalidate);
   document.getElementById('btnPreviewClose').addEventListener('click', async () => {
     invalidate();
+    if (!document.getElementById('frmCloseTrade').reportValidity()) return;
     const submitted=JSON.stringify(readForm());
     const box = document.getElementById('closePreviewBox');
     try {
@@ -882,31 +929,64 @@ function openSettleModal(tradeId) {
   });
 }
 
-function openQuoteModal(symbol, contractKey) {
-  openModal(`更新報價：${symbol}`, `
+function openQuoteModal(tradeId) {
+  const t = state.dashboard?.trades.find(row => row.id === tradeId);
+  if (!t) return;
+  const {symbol, contract_key} = t;
+  const width = spreadWidth(t);
+  const combo = t.legs.length > 1;
+  const desc = t.legs.map(l => l.asset_class === 'STOCK' ? `${l.side} ${l.ratio}股` :
+    `${l.open_action} ${l.strike}${l.right?.[0] || ''}`).join(' / ');
+  openModal(`更新報價 · ${symbol} ${t.primary_expiry || ''}`, `
+    <p>${esc(desc)}</p>
+    <p class="muted-note">${combo ? '請用整個組合嘅現價，唔好填單一腿、指數或總市值。' : '請用單位報價。'}只填最新報價，系統以輸入時間計，15 分鐘後停止顯示止賺進度。${modelFor(t,displayQuotes(state.dashboard))?.days >= 0 ? '舊價可用「試算平倉」。' : ''}</p>
     <form id="frmQuote" class="form-grid">
-      <label style="grid-column:1/-1;"><span>合約鍵值</span><input name="contract_key" value="${esc(contractKey)}" readonly /></label>
-      <label><span>買價 Bid</span><input name="bid" type="number" step="0.01" value="0.50" /></label>
-      <label><span>賣價 Ask</span><input name="ask" type="number" step="0.01" value="0.60" /></label>
-      <label><span>口徑</span><select name="price_basis"><option value="MID">中間價 MID</option><option value="BID">BID</option><option value="ASK">ASK</option></select></label>
-      <label><span>來源</span><input name="source" value="手動更新" /></label>
-      <div class="btn-row" style="grid-column:1/-1;"><button class="btn btn-primary" type="submit">更新並重算未實現</button></div>
+      <label class="wb-full"><span>報價方式</span><select name="price_basis">
+        <option value="MARK">直接填${combo?'組合':''}參考價</option>
+        <option value="MID">買賣中間價 MID</option><option value="BID">買價 BID</option><option value="ASK">賣價 ASK</option>
+      </select></label>
+      <label class="wb-full"><span>${combo?'組合':''}參考價（美元，填正數或 0）</span><input name="mark_price" type="number" inputmode="decimal" min="0" step="0.0001" required /></label>
+      <label><span>買價 Bid</span><input name="bid" type="number" inputmode="decimal" min="0" step="0.0001" /></label>
+      <label><span>賣價 Ask</span><input name="ask" type="number" inputmode="decimal" min="0" step="0.0001" /></label>
+      <label class="wb-full"><span>來源</span><input name="source" value="手動更新" /></label>
+      <div class="btn-row wb-full"><button class="btn btn-primary" type="submit">更新並重算未實現</button></div>
     </form>
   `);
-  document.getElementById('frmQuote').addEventListener('submit', async (e) => {
+  const form = document.getElementById('frmQuote');
+  const {price_basis, mark_price, bid, ask} = form.elements;
+  function mode() {
+    for (const input of [mark_price, bid, ask]) {
+      const visible = (input === mark_price) === (price_basis.value === 'MARK');
+      input.required = visible;
+      input.disabled = !visible;
+      input.parentElement.classList.toggle('hidden', !visible);
+    }
+  }
+  price_basis.onchange = mode;
+  mode();
+  form.addEventListener('submit', async e => {
     e.preventDefault();
-    const fd = new FormData(e.target);
-    try {
-      await api('/api/quotes', {
-        method: 'POST',
-        body: { symbol, contract_key: contractKey, bid: fd.get('bid'), ask: fd.get('ask'), price_basis: fd.get('price_basis'), source: fd.get('source') },
-      });
+    const current = state.dashboard?.trades.find(tr => tr.id === tradeId);
+    if (current?.contract_key !== contract_key || !(Number(current.remaining_sets) > 0)) {
       closeModal();
-      showToast('已更新報價及未實現估值');
+      return showToast('持倉已變更，請重新核對。', true);
+    }
+    const fields = Object.fromEntries(new FormData(form));
+    const prices = price_basis.value === 'MARK' ? [units(fields.mark_price)] : [units(fields.bid), units(fields.ask)];
+    if (prices.some(n => n == null || (width && n > width))) {
+      return showToast(width ? `請核對組合報價，價差闊度為 ${fmtUsd(width / 10000)}。` : '請核對報價。',true);
+    }
+    if (prices.length === 2 && prices[0] > prices[1]) return showToast('買價不可高過賣價。',true);
+    const button = form.querySelector('button');
+    button.disabled = true;
+    try {
+      await api('/api/quotes', {method:'POST', body:{symbol, contract_key, ...fields}});
+      if (form.isConnected) closeModal();
+      showToast('已更新參考價，未有任何成交');
       await refreshDashboard();
     } catch (err) {
       showToast(err.message, true);
-    }
+    } finally { button.disabled = false; }
   });
 }
 

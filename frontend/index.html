@@ -1,20 +1,29 @@
 <!DOCTYPE html>
-<html lang="zh-HK">
+<html lang="zh-HK" data-theme="dusk">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <title>Lawrence 期權策略工作台 V2.4.1</title>
+  <title>Lawrence 期權策略工作台 V2.4.2</title>
+  <meta name="theme-color" content="#191e23" />
+  <script src="/static/js/theme242.js?v=2.4.2"></script>
   <link rel="manifest" href="/static/manifest.webmanifest" />
-  <link rel="stylesheet" href="/static/styles.css?v=2.4.1" />
-  <link rel="stylesheet" href="/static/manage241.css?v=2.4.1" />
+  <link rel="stylesheet" href="/static/styles.css?v=2.4.2" />
+  <link rel="stylesheet" href="/static/manage241.css?v=2.4.2" />
+  <link rel="stylesheet" href="/static/comfort242.css?v=2.4.2" />
 </head>
 <body class="simple-mode">
   <div class="app-shell">
     <!-- Top Safety & Mode Ribbon -->
     <div class="safety-ribbon">
-      <span>🛡️ <strong>Options Workbench <span class="js-app-version">V2.4.1</span></strong>｜僅供個人記錄、研究與模擬，絕不自動落真倉、不連券商下單｜私人登入＋多用戶獨立帳本隔離</span>
+      <span><strong>Options Workbench</strong>　記錄及模擬專用 · 不連券商下單</span>
       <div class="ribbon-toggles">
         <span id="v24SyncBadge" class="tag tag-neutral">DEMO · 訪客示範</span>
+        <label class="theme-picker">配色
+          <select id="appearance" aria-label="畫面配色">
+            <option value="auto">跟系統</option><option value="paper">暖白</option>
+            <option value="dusk" selected>柔夜</option><option value="blue">經典藍</option>
+          </select>
+        </label>
         <button id="btnToggleSimple" class="pill-btn active" type="button">簡易模式：開</button>
         <button id="btnToggleTeach" class="pill-btn active" type="button">教學提示：開</button>
       </div>
@@ -24,7 +33,7 @@
     <header class="top-header">
       <div class="brand-row">
         <div>
-          <h1 class="brand-title">Lawrence 期權策略工作台 <span class="badge-v2 js-app-version">V2.4.1</span></h1>
+          <h1 class="brand-title">Lawrence 期權策略工作台 <span class="badge-v2 js-app-version">V2.4.2</span></h1>
           <div id="clockBar" class="clock-bar">載入時區時間（紐約 ET / Las Vegas PT）…</div>
         </div>
         <div class="header-actions" style="flex-wrap:wrap;">
@@ -102,7 +111,7 @@
         </button>
         <button id="qaManagePos" class="quick-action-card" type="button">
           <span class="qa-title">2. 我要管理持倉</span>
-          <span class="qa-sub">平倉、Roll 換倉、到期結算</span>
+          <span class="qa-sub">止賺進度、更新報價、平倉</span>
         </button>
         <button id="qaTakeProfit" class="quick-action-card" type="button">
           <span class="qa-title">3. 我要計止賺／平倉</span>
@@ -133,8 +142,8 @@
         </button>
         <button class="kpi-card" data-kpi="unrealized_pnl" type="button">
           <div class="kpi-label">未實現盈虧（點擊睇公式）</div>
-          <div id="kpiUnrealized" class="kpi-value mono">$0.00</div>
-          <div id="kpiUnrealizedSub" class="kpi-sub">欠報價絕不填 0</div>
+          <div id="kpiUnrealized" class="kpi-value mono">—</div>
+          <div id="kpiUnrealizedSub" class="kpi-sub">等候報價資料</div>
         </button>
       </section>
 
@@ -166,7 +175,7 @@
       <!-- Alerts Strip -->
       <section id="alertsSection" class="card alerts-card">
         <div class="card-head">
-          <h3>風險與到期提示（即將到期／待核對／可能接貨／每週額度）</h3>
+          <h3>風險與到期提示</h3>
         </div>
         <div id="alertsList" class="alerts-list"></div>
       </section>
@@ -185,6 +194,7 @@
             </select>
             <select id="fltSort">
               <option value="DATE_DESC">開倉日（新→舊）</option>
+              <option value="EXPIRY">到期日（近→遠）</option>
               <option value="PNL_DESC">已實現盈虧（高→低）</option>
               <option value="PNL_ASC">已實現盈虧（低→高）</option>
               <option value="SYMBOL">代號 A→Z</option>
@@ -197,7 +207,7 @@
 
     <!-- TAB 2: PRE-TRADE SAFETY CHECK, SIMULATOR & TAKE-PROFIT CALCULATOR -->
     <main id="tab-ordercheck" class="tab-panel">
-      <div class="sim-banner">🧪 <strong>落單前安全核對 &amp; 止賺計算機（<span class="js-app-version">V2.4.1</span>）</strong>｜嚴格分開「組合模擬股數」與「戶口已核實總股數」（絕不相加）、遵守 XSP 現金結算規格，任何輸入改動即刻清除舊結果重新計算。</div>
+      <div class="sim-banner">🧪 <strong>落單前安全核對 &amp; 止賺計算機（<span class="js-app-version">V2.4.2</span>）</strong>｜嚴格分開「組合模擬股數」與「戶口已核實總股數」（絕不相加）、遵守 XSP 現金結算規格，任何輸入改動即刻清除舊結果重新計算。</div>
       <div class="split-layout">
         <!-- Left: Input Card -->
         <section id="ocInputCard" class="card">
@@ -740,7 +750,7 @@
           <div id="restoreOutput"></div>
 
           <hr class="divider" />
-          <h4>V2.4.1 加密備份與安全雲端合併遷移（絕不覆蓋現有雲端帳本）</h4>
+          <h4>V2.4.2 加密備份與安全雲端合併遷移（絕不覆蓋現有雲端帳本）</h4>
           <div class="form-grid compact-grid">
             <label>
               <span>加密備份密碼（最少 8 字元，切勿分享）</span>
@@ -771,7 +781,7 @@
   </nav>
 
   <!-- MODAL OVERLAY -->
-  <div id="modalBackdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+  <div id="modalBackdrop" class="modal-backdrop hidden" role="dialog" aria-labelledby="modalTitle" aria-modal="true">
     <div class="modal-dialog">
       <div class="modal-head">
         <h3 id="modalTitle">視窗</h3>
@@ -781,7 +791,7 @@
     </div>
   </div>
 
-  <!-- V2.4.1 Privacy Conceal & Safe Recovery Shield (zero sensitive data) -->
+  <!-- V2.4.2 Privacy Conceal & Safe Recovery Shield (zero sensitive data) -->
   <div id="v24PrivacyShield" class="privacy-shield hidden" role="dialog" aria-modal="true" aria-labelledby="v24ShieldTitle">
     <div class="privacy-shield-card">
       <div class="privacy-shield-eyebrow">🛡️ 私人畫面保護</div>
@@ -794,6 +804,6 @@
     </div>
   </div>
 
-  <script type="module" src="/static/js/app.js?v=2.4.1"></script>
+  <script type="module" src="/static/js/app.js?v=2.4.2"></script>
 </body>
 </html>

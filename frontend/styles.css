@@ -57,7 +57,7 @@ html, body {
   border: 1px solid rgba(56, 189, 248, 0.3);
   border-radius: 10px;
   font-size: 12.5px;
-  color: #bae6fd;
+  color: var(--accent);
 }
 
 .ribbon-toggles {
@@ -80,7 +80,7 @@ html, body {
 .pill-btn.active {
   background: var(--accent-strong);
   border-color: var(--accent);
-  color: #04121f;
+  color: var(--on-accent);
   font-weight: 700;
 }
 
@@ -113,7 +113,7 @@ html, body {
 
 .badge-v2 {
   background: var(--accent);
-  color: #061424;
+  color: var(--on-accent);
   font-size: 12px;
   font-weight: 800;
   padding: 2px 8px;
@@ -194,7 +194,7 @@ input:focus, select:focus, textarea:focus {
 .btn:hover { opacity: 0.92; }
 .btn:active { transform: scale(0.99); }
 .btn:disabled { opacity: 0.45; cursor: not-allowed; }
-.btn-primary { background: var(--accent); color: #041322; }
+.btn-primary { background: var(--accent); color: var(--on-accent); }
 .btn-secondary { background: var(--surface-2); color: var(--text); border-color: var(--border); }
 .btn-outline { background: transparent; color: var(--accent); border-color: var(--accent); }
 .btn-danger { background: var(--danger); color: #fff; }
@@ -225,7 +225,7 @@ input:focus, select:focus, textarea:focus {
   border-radius: 999px;
   border: 1px solid rgba(56, 189, 248, 0.55);
   background: rgba(56, 189, 248, 0.14);
-  color: #7dd3fc;
+  color: var(--accent);
   font-size: 15px;
   font-weight: 800;
   cursor: pointer;
@@ -234,7 +234,7 @@ input:focus, select:focus, textarea:focus {
 }
 .help-q:hover {
   background: var(--accent);
-  color: #041322;
+  color: var(--on-accent);
 }
 .template-select {
   max-width: 280px;
@@ -257,7 +257,7 @@ input:focus, select:focus, textarea:focus {
   padding: 14px;
   border-radius: var(--radius);
   border: 1px solid var(--border);
-  background: linear-gradient(155deg, #16233d 0%, #10192b 100%);
+  background: linear-gradient(155deg, var(--surface-2) 0%, var(--surface) 100%);
   color: var(--text);
   cursor: pointer;
   transition: border-color 0.15s, transform 0.1s;
@@ -268,7 +268,7 @@ input:focus, select:focus, textarea:focus {
 }
 .quick-action-card.primary-action {
   border-color: rgba(56, 189, 248, 0.55);
-  background: linear-gradient(155deg, rgba(14, 165, 233, 0.22) 0%, #111d34 100%);
+  background: linear-gradient(155deg, rgba(14, 165, 233, 0.22) 0%, var(--surface-2) 100%);
 }
 .qa-title { font-size: 15px; font-weight: 800; color: var(--text); }
 .qa-sub { font-size: 12px; color: var(--muted); }
@@ -297,7 +297,7 @@ input:focus, select:focus, textarea:focus {
 }
 .nav-tab.active {
   background: var(--accent);
-  color: #051324;
+  color: var(--on-accent);
   border-color: var(--accent);
 }
 
@@ -390,15 +390,15 @@ input:focus, select:focus, textarea:focus {
   font-weight: 700;
   white-space: nowrap;
 }
-.tag-credit { background: var(--credit-bg); color: #6ee7b7; border: 1px solid rgba(16, 185, 129, 0.4); }
-.tag-debit { background: var(--debit-bg); color: #fcd34d; border: 1px solid rgba(245, 158, 11, 0.4); }
-.tag-danger { background: var(--danger-bg); color: #fda4af; border: 1px solid rgba(244, 63, 94, 0.45); }
-.tag-info { background: rgba(56, 189, 248, 0.15); color: #7dd3fc; border: 1px solid rgba(56, 189, 248, 0.35); }
-.tag-warn { background: var(--debit-bg); color: #fde68a; border: 1px solid rgba(245, 158, 11, 0.4); }
+.tag-credit { background: var(--credit-bg); color: var(--positive); border: 1px solid rgba(16, 185, 129, 0.4); }
+.tag-debit { background: var(--debit-bg); color: var(--warning); border: 1px solid rgba(245, 158, 11, 0.4); }
+.tag-danger { background: var(--danger-bg); color: var(--negative); border: 1px solid rgba(244, 63, 94, 0.45); }
+.tag-info { background: rgba(56, 189, 248, 0.15); color: var(--accent); border: 1px solid rgba(56, 189, 248, 0.35); }
+.tag-warn { background: var(--debit-bg); color: var(--warning); border: 1px solid rgba(245, 158, 11, 0.4); }
 .tag-neutral { background: var(--surface-2); color: var(--muted); border: 1px solid var(--border); }
 
-.val-pos { color: #6ee7b7; }
-.val-neg { color: #fda4af; }
+.val-pos { color: var(--positive); }
+.val-neg { color: var(--negative); }
 
 /* 3-Tier Traffic Light Pre-Trade Safety Banner */
 .safety-banner {
@@ -410,17 +410,17 @@ input:focus, select:focus, textarea:focus {
 .safety-banner.safety-green {
   background: rgba(16, 185, 129, 0.12);
   border-color: rgba(16, 185, 129, 0.55);
-  color: #d1fae5;
+  color: var(--positive);
 }
 .safety-banner.safety-yellow {
   background: rgba(245, 158, 11, 0.13);
   border-color: rgba(245, 158, 11, 0.6);
-  color: #fef3c7;
+  color: var(--warning);
 }
 .safety-banner.safety-red {
   background: rgba(244, 63, 94, 0.18);
   border-color: rgba(244, 63, 94, 0.75);
-  color: #ffe4e6;
+  color: var(--negative);
 }
 .safety-title { font-size: 15px; font-weight: 800; margin-bottom: 4px; }
 .safety-disclaimer { font-size: 12.5px; opacity: 0.92; margin-top: 4px; }
@@ -430,7 +430,7 @@ input:focus, select:focus, textarea:focus {
 .stale-banner {
   background: rgba(56, 189, 248, 0.15);
   border: 1px solid var(--accent);
-  color: #e0f2fe;
+  color: var(--accent);
   border-radius: 10px;
   padding: 14px;
   font-size: 14px;
@@ -460,7 +460,7 @@ input:focus, select:focus, textarea:focus {
 .tp-chip.active {
   background: var(--accent);
   border-color: var(--accent);
-  color: #041322;
+  color: var(--on-accent);
 }
 
 /* Alerts */
@@ -529,7 +529,7 @@ input:focus, select:focus, textarea:focus {
   gap: 8px;
   margin-top: 10px;
   padding-top: 8px;
-  border-top: 1px solid rgba(255,255,255,0.06);
+  border-top: 1px solid var(--border);
   font-size: 12.5px;
 }
 
@@ -616,7 +616,7 @@ input:focus, select:focus, textarea:focus {
 .sim-banner {
   background: rgba(245, 158, 11, 0.14);
   border: 1px solid rgba(245, 158, 11, 0.45);
-  color: #fde68a;
+  color: var(--warning);
   border-radius: 10px;
   padding: 10px 12px;
   font-size: 13px;
@@ -797,7 +797,7 @@ body.hide-teach .teach-hint {
     left: 0;
     right: 0;
     bottom: 0;
-    background: rgba(11, 17, 30, 0.96);
+    background: var(--surface);
     backdrop-filter: blur(12px);
     -webkit-backdrop-filter: blur(12px);
     border-top: 1px solid var(--border);
@@ -854,12 +854,12 @@ body.hide-teach .teach-hint {
   border-radius: 10px;
   padding: 10px 12px;
   margin: 8px 0;
-  color: #ffe4e6;
+  color: var(--negative);
 }
 .actual-risk-box.unverified-box {
   background: rgba(245, 158, 11, 0.13);
   border-color: rgba(245, 158, 11, 0.65);
-  color: #fef3c7;
+  color: var(--warning);
 }
 .actual-risk-headline {
   font-size: 13.5px;
@@ -869,7 +869,7 @@ body.hide-teach .teach-hint {
   overflow-wrap: anywhere;
 }
 .sim-assumption-box {
-  background: rgba(15, 23, 42, 0.72);
+  background: var(--surface);
   border: 1.5px dashed rgba(245, 158, 11, 0.55);
   border-radius: 10px;
   padding: 10px 12px;
@@ -889,7 +889,7 @@ body.hide-teach .teach-hint {
   gap: 6px 10px;
   padding: 8px 10px;
   border-radius: 8px;
-  background: rgba(15, 23, 42, 0.75);
+  background: var(--surface);
   border: 1px solid rgba(56, 189, 248, 0.28);
   font-size: 13px;
   min-width: 0;
@@ -904,7 +904,7 @@ body.hide-teach .teach-hint {
 }
 .closing-leg-qty {
   font-weight: 800;
-  color: #38bdf8;
+  color: var(--accent);
   white-space: nowrap;
 }
 .combo-close-summary {
@@ -963,7 +963,7 @@ body.wb-privacy-concealed #toast {
   position: fixed;
   inset: 0;
   z-index: 99999;
-  background: #070d19;
+  background: var(--bg);
   display: flex;
   align-items: center;
   justify-content: center;

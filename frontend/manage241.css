@@ -17,7 +17,7 @@
   gap: 6px;
   min-width: 0;
   font-size: 14px;
-  color: #bed1e3;
+  color: var(--muted);
 }
 .wb-panel input,
 .wb-panel select {
@@ -30,28 +30,28 @@
 }
 .wb-note {
   font-size: 13px;
-  color: #b3c7dc;
+  color: var(--muted);
   margin: 6px 0;
   line-height: 1.6;
 }
 .wb-chip {
-  color: #65d7ff;
+  color: var(--accent);
   letter-spacing: 0.03em;
   font-weight: 600;
   margin-bottom: 12px;
 }
 .wb-panel details {
-  border-top: 1px solid #344563;
+  border-top: 1px solid var(--border);
   padding: 12px 0;
 }
 .wb-panel summary {
   cursor: pointer;
-  color: #89daff;
+  color: var(--accent);
 }
 .wb-panel h4 {
   font-size: 14px;
   margin: 6px 0 0;
-  color: #7cdfff;
+  color: var(--accent);
 }
 .wb-panel .wb-actions,
 .pool-card .wb-actions {
@@ -64,7 +64,7 @@
 }
 .wb-diff {
   border-radius: 10px;
-  background: #101c30;
+  background: var(--surface-2);
   padding: 10px;
 }
 .wb-row {
@@ -72,28 +72,28 @@
   grid-template-columns: 1fr 1fr 1fr;
   gap: 8px;
   padding: 12px 4px;
-  border-bottom: 1px solid #26364d;
+  border-bottom: 1px solid var(--border);
   font-size: 14px;
   font-variant-numeric: tabular-nums;
 }
 .wb-row span:nth-child(2),
 .wb-th {
-  color: #b1c4dd;
+  color: var(--muted);
 }
 .wb-row b {
-  color: #7ce8cb;
+  color: var(--positive);
 }
 .wb-panel .wb-error:not(:empty) {
-  background: #451e32;
-  color: #ffd0d9;
+  background: var(--danger-bg);
+  color: var(--negative);
   border-radius: 9px;
   padding: 12px;
   margin-top: 10px;
 }
 .wb-remove {
-  color: #ffadb7;
-  background: #401e30;
-  border: 1px solid #994761;
+  color: var(--negative);
+  background: var(--danger-bg);
+  border: 1px solid var(--negative);
 }
 #wbVault {
   margin: 14px 0 6px;
@@ -119,12 +119,12 @@
 
 .wb-panel .btn-primary {
   background: var(--accent);
-  color: #041322;
+  color: var(--on-accent);
   border-color: var(--accent);
 }
 .btn[data-wb='pool'],
 .btn[data-wb='trade'],
 .btn.wb-history {
-  color: #65d7ff;
-  border-color: #387da3;
+  color: var(--accent);
+  border-color: var(--accent);
 }

@@ -1,5 +1,5 @@
-import { api, esc, fmtUsd, openModal, pnlClass, showToast } from './api.js?v=2.4.1';
-import { renderPayoffChart } from './charts.js?v=2.4.1';
+import { api, esc, fmtUsd, openModal, pnlClass, showToast } from './api.js?v=2.4.2';
+import { renderPayoffChart } from './charts.js?v=2.4.2';
 
 let defaultExpiryNy = '2027-01-15';
 let defaultFarExpiryNy = '2028-01-21';
@@ -1346,7 +1346,7 @@ export async function runOrderCheck(seq = ocReqSeq) {
             <div><span class="tag tag-danger">已停止計算</span> <strong>實際識別結構：${esc(rec.strategy_name)}</strong></div>
             <span class="tag tag-neutral">原輸入：Net ${esc(payload.net_type)}</span>
           </div>
-          <p style="margin:8px 0;font-weight:700;color:#ffe4e6;">${esc(pf.physical_delivery_conflict ? pf.block_reason : (ic.alert || pf.block_reason))}</p>
+          <p style="margin:8px 0;font-weight:700;color:var(--negative);">${esc(pf.physical_delivery_conflict ? pf.block_reason : (ic.alert || pf.block_reason))}</p>
           <p class="muted-note">系統已立即停止輸出最大盈利、最大虧損、Breakeven、止賺平倉價及盈虧圖，亦已停用「以此組合記一筆交易」按鈕，不會靜默代填預設值、交換 Long / Short 或修改真實交易紀錄。</p>
           ${pf.physical_delivery_conflict ? `
             <div class="btn-row">
@@ -1451,12 +1451,12 @@ export async function runOrderCheck(seq = ocReqSeq) {
           <div class="actual-risk-box" id="actualShortfallRiskBox">
             <div class="actual-risk-headline">🚨 ${esc(ars.headline)}</div>
             <div class="kv-row" style="border-bottom-color:rgba(244,63,94,0.3);"><span>實際最大虧損（依已核實持股／保護期限）</span><strong class="mono val-neg">⚠️ 理論上無上限（未覆蓋空頭 Call）</strong></div>
-            <div class="muted-note" style="color:#fecdd3;margin-top:4px;">${esc(ars.no_actual_cost_note || '')}</div>
+            <div class="muted-note" style="color:var(--negative);margin-top:4px;">${esc(ars.no_actual_cost_note || '')}</div>
           </div>
         ` : (isUnverifiedSimOnly ? `
           <div class="actual-risk-box unverified-box" id="actualUnverifiedRiskBox">
             <div class="actual-risk-headline">⚠️ ${esc(ars.headline)}</div>
-            <div class="muted-note" style="color:#fde68a;margin-top:4px;">${esc(ars.no_actual_cost_note || '')}</div>
+            <div class="muted-note" style="color:var(--warning);margin-top:4px;">${esc(ars.no_actual_cost_note || '')}</div>
           </div>
         ` : '')}
         <div class="kv-row" style="margin-top:8px;"><span>每股報價 / 每組金額 / 成張單總額</span><span class="mono">$${esc(qc.per_share_quote)} ／ $${esc(qc.per_set_amount)} ／ <strong>$${esc(qc.total_order_amount)}</strong></span></div>
@@ -1489,7 +1489,7 @@ export async function runOrderCheck(seq = ocReqSeq) {
             ${pf.multi_expiry_timeline.map((step, i) => `
               <div class="closing-leg-row" style="flex-direction:column;align-items:flex-start;">
                 <div><strong>階段 ${i + 1}｜到期日 ${esc(step.expiry)}：</strong><span class="mono">${esc(step.legs.join(' ＋ '))}</span></div>
-                <div class="muted-note" style="color:${step.note.includes('無上限') ? '#fda4af' : 'var(--muted)'};">${esc(step.note)}</div>
+                <div class="muted-note" style="color:${step.note.includes('無上限') ? 'var(--negative)' : 'var(--muted)'};">${esc(step.note)}</div>
               </div>
             `).join('')}
           </div>

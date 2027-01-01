@@ -20,6 +20,7 @@ export function renderPayoffChart(canvas, readoutEl, curve, breakevens = []) {
 
   if (!canvas._bound) {
     canvas._bound = true;
+    canvas.addEventListener('themechange', () => drawChart(canvas, null));
     const handlePointer = (ev) => {
       if (!currentCurve.length) return;
       const rect = canvas.getBoundingClientRect();
@@ -44,15 +45,17 @@ export function renderPayoffChart(canvas, readoutEl, curve, breakevens = []) {
 
 function drawChart(canvas, hoverIdx) {
   const ctx = canvas.getContext('2d');
+  const style = getComputedStyle(canvas);
+  const color = name => style.getPropertyValue('--' + name).trim();
   const w = canvas.width;
   const h = canvas.height;
   ctx.clearRect(0, 0, w, h);
 
-  ctx.fillStyle = '#080d18';
+  ctx.fillStyle = color('surface-2');
   ctx.fillRect(0, 0, w, h);
 
   if (!currentCurve.length) {
-    ctx.fillStyle = '#93a4c3';
+    ctx.fillStyle = color('muted');
     ctx.font = '13px -apple-system, sans-serif';
     ctx.fillText('此結構屬跨期或非標準合約，已阻止套用同到期日損益曲線。', 20, h / 2);
     return;
@@ -85,7 +88,7 @@ function drawChart(canvas, hoverIdx) {
   ctx.stroke();
 
   // Y labels
-  ctx.fillStyle = '#93a4c3';
+  ctx.fillStyle = color('muted');
   ctx.font = '11px ui-monospace, monospace';
   [maxY, 0, minY].forEach((val) => {
     const yy = yOf(val);
@@ -113,7 +116,7 @@ function drawChart(canvas, hoverIdx) {
   }
 
   // Gross Expiry Line
-  ctx.strokeStyle = '#38bdf8';
+  ctx.strokeStyle = color('accent');
   ctx.lineWidth = 2.4;
   ctx.beginPath();
   currentCurve.forEach((p, idx) => {
@@ -126,7 +129,7 @@ function drawChart(canvas, hoverIdx) {
   // Net (After Fees) Line dashed
   ctx.save();
   ctx.setLineDash([4, 4]);
-  ctx.strokeStyle = '#f59e0b';
+  ctx.strokeStyle = color('debit');
   ctx.lineWidth = 1.5;
   ctx.beginPath();
   currentCurve.forEach((p, idx) => {
@@ -141,7 +144,7 @@ function drawChart(canvas, hoverIdx) {
   currentBreakevens.forEach((be) => {
     if (be >= minS && be <= maxS) {
       const bx = xOf(be);
-      ctx.fillStyle = '#fde68a';
+      ctx.fillStyle = color('warning');
       ctx.beginPath();
       ctx.arc(bx, zeroY, 4.5, 0, Math.PI * 2);
       ctx.fill();
@@ -155,14 +158,14 @@ function drawChart(canvas, hoverIdx) {
     const pt = currentCurve[hoverIdx];
     const hx = xOf(pt.spot);
     const hy = yOf(pt.gross);
-    ctx.strokeStyle = 'rgba(255,255,255,0.45)';
+    ctx.strokeStyle = color('muted');
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.moveTo(hx, padT);
     ctx.lineTo(hx, h - padB);
     ctx.stroke();
 
-    ctx.fillStyle = '#ffffff';
+    ctx.fillStyle = color('text');
     ctx.beginPath();
     ctx.arc(hx, hy, 5, 0, Math.PI * 2);
     ctx.fill();
